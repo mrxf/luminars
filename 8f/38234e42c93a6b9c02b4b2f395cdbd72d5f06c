@@ -1,0 +1,18 @@
+crates/luminars-core/src/lib.rs
+  h_8f297825d1fe21 22-23
+crates/luminars-core/src/recipe.rs
+  h_8f297825d1fe21 576-577,582-597,1146-1148,1263-1274
+crates/luminars-render/src/cpu.rs
+  h_8f297825d1fe21 32-33,267-274,1394-1397,1400-1402,1404-1410,1421-1427,1429-1431,1433-1435,1651-1738
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.1",
+  "base_commit_sha": "8f38234e42c93a6b9c02b4b2f395cdbd72d5f06c",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
