@@ -1687,6 +1687,21 @@ fn apply_hair_retouch(
     let rwh = cfg.remove_white_hair;
     let gloss = cfg.gloss;
 
+    // Precompute local surrounding hair luminance so white strands embedded in dark hair
+    // are cleanly distinguished from bright, uniform background wall pixels at the hair edge.
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let luma_l: Vec<f32> = src
+        .pixels
+        .iter()
+        .map(|p| linear_rgb_to_lab([p[0], p[1], p[2]])[0])
+        .collect();
+    let surround_r = ((src.short_edge() as f32 * 0.012).round() as usize).clamp(4, 18);
+    let local_l_mean = box_filter(&luma_l, w, h, surround_r);
+
+    // Erode hair_mask slightly so soft flyaway boundary pixels overlapping the wall are excluded
+    let hair_eroded = box_filter(&hair_mask.data, w, h, (surround_r / 2).clamp(2, 6));
+
     let pixels: Vec<[f32; 4]> = src
         .pixels
         .par_iter()
@@ -1700,11 +1715,13 @@ fn apply_hair_retouch(
             let mut modified = false;
 
             if rwh > 1e-4 {
-                // White/grey strands are significantly brighter than natural dark hair and low-chroma
+                // Strict interior hair gate + dark-hair surround gate prevents ANY halo on bright walls
+                let interior_hair = smoothstep(0.58, 0.88, hw) * smoothstep(0.55, 0.85, hair_eroded[idx]);
+                let in_dark_surround = 1.0 - smoothstep(42.0, 62.0, local_l_mean[idx]);
                 let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
                 let l_excess = smoothstep(dark_l + 8.0, dark_l + 24.0, lab[0]);
                 let low_chroma = 1.0 - smoothstep(8.0, 18.0, chroma);
-                let w = hw * l_excess * low_chroma * rwh;
+                let w = interior_hair * in_dark_surround * l_excess * low_chroma * rwh;
                 if w > 1e-3 {
                     // Keep 20% of original relative brightness so individual strands stay 3D & natural
                     let target_l = dark_l + (lab[0] - dark_l) * 0.20;
