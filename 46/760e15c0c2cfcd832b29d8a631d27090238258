@@ -1,0 +1,14 @@
+crates/luminars-vision/src/onnx.rs
+  h_8f297825d1fe21 677-678,683-700,813-852,854-881,898-960
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.1",
+  "base_commit_sha": "46760e15c0c2cfcd832b29d8a631d27090238258",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
