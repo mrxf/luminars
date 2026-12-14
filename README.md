@@ -19,11 +19,17 @@ Luminars is designed as a deterministic, declarative image-processing backend bu
 ## Quick Start
 
 ```bash
-# Build & run tests (CPU Rayon backend, zero native GPU SDK required)
+# Build & run tests (CPU Rayon backend, zero native GPU/ONNX SDK required)
 cargo test --workspace
 
-# Build with optional cross-platform wgpu Compute Shader backend (Metal / Vulkan / DX12)
-cargo build --workspace --features gpu
+# Build with ONNX Runtime (BiSeNet + FaceMesh; add onnx-coreml / onnx-cuda / onnx-directml for HW acceleration)
+cargo test --workspace --features onnx
+
+# Build with both wgpu Compute Shaders and ONNX Runtime enabled
+cargo build --workspace --features "gpu,onnx"
+
+# Inspect ONNX Runtime & local model catalog status ($LUMINARS_MODEL_DIR or .luminars/models)
+cargo run -p luminars-cli --features onnx -- models
 
 # Export the JSON Schema of Recipe (for LLM Structured Outputs)
 cargo run -p luminars-cli -- schema

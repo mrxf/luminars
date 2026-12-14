@@ -58,12 +58,42 @@ impl RenderBackend for CpuBackend {
                     tile.src_x,
                     tile.src_y,
                 )?;
+                let eye_patch = if input.recipe.retouch.eye_brighten > 1e-4 {
+                    extract_upsampled_mask_for_tile(
+                        input.analysis.and_then(|a| a.eye_mask.as_ref()),
+                        img.width,
+                        img.height,
+                        &patch,
+                        tile.src_x,
+                        tile.src_y,
+                    )?
+                } else {
+                    None
+                };
+                let teeth_patch = if input.recipe.retouch.teeth_whiten > 1e-4 {
+                    extract_upsampled_mask_for_tile(
+                        input.analysis.and_then(|a| a.teeth_mask.as_ref()),
+                        img.width,
+                        img.height,
+                        &patch,
+                        tile.src_x,
+                        tile.src_y,
+                    )?
+                } else {
+                    None
+                };
+
+                let masks = PatchMasks {
+                    skin: skin_patch.as_ref(),
+                    blemish: blemish_patch.as_ref(),
+                    eye: eye_patch.as_ref(),
+                    teeth: teeth_patch.as_ref(),
+                };
 
                 let processed = render_patch(
                     &patch,
                     input.recipe,
-                    skin_patch.as_ref(),
-                    blemish_patch.as_ref(),
+                    &masks,
                     input.lut,
                     fs_radius as usize,
                 )?;
@@ -87,14 +117,30 @@ impl RenderBackend for CpuBackend {
                 Some(m) => Some(m.resize_bilinear(img.width, img.height)?),
                 None => None,
             };
-            render_patch(
-                img,
-                input.recipe,
-                skin_mask.as_ref(),
-                blemish_mask.as_ref(),
-                input.lut,
-                fs_radius as usize,
-            )?
+            let eye_mask = if input.recipe.retouch.eye_brighten > 1e-4 {
+                match input.analysis.and_then(|a| a.eye_mask.as_ref()) {
+                    Some(m) => Some(guided_filter_upsample(m, img, 0.008, 1e-3)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let teeth_mask = if input.recipe.retouch.teeth_whiten > 1e-4 {
+                match input.analysis.and_then(|a| a.teeth_mask.as_ref()) {
+                    Some(m) => Some(guided_filter_upsample(m, img, 0.008, 1e-3)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let masks = PatchMasks {
+                skin: skin_mask.as_ref(),
+                blemish: blemish_mask.as_ref(),
+                eye: eye_mask.as_ref(),
+                teeth: teeth_mask.as_ref(),
+            };
+            render_patch(img, input.recipe, &masks, input.lut, fs_radius as usize)?
         };
 
         // Stage 3: Inverse-warp geometric liquify (runs on whole frame with smooth falloff)
@@ -107,6 +153,13 @@ impl RenderBackend for CpuBackend {
 
         Ok(graded_and_retouched)
     }
+}
+
+pub(crate) struct PatchMasks<'a> {
+    pub skin: Option<&'a MaskBuffer>,
+    pub blemish: Option<&'a MaskBuffer>,
+    pub eye: Option<&'a MaskBuffer>,
+    pub teeth: Option<&'a MaskBuffer>,
 }
 
 fn extract_upsampled_mask_for_tile(
@@ -144,25 +197,31 @@ fn extract_upsampled_mask_for_tile(
 pub(crate) fn render_patch(
     src: &LinearImage,
     recipe: &Recipe,
-    skin_mask: Option<&MaskBuffer>,
-    blemish_mask: Option<&MaskBuffer>,
+    masks: &PatchMasks<'_>,
     lut: Option<&Lut3D>,
     fs_radius: usize,
 ) -> Result<LinearImage> {
     // Stage 1: Linear color grading + skin tone HSL + 3D LUT
-    let mut graded = apply_color_pipeline(src, &recipe.color, skin_mask, lut)?;
+    let mut graded = apply_color_pipeline(src, &recipe.color, masks.skin, lut)?;
 
     // Stage 2: Edge-preserving Frequency Separation smoothing + blemish suppression
     let fs = &recipe.retouch.frequency_separation;
-    let blemish_active = recipe.retouch.auto_blemish_removal.enabled && blemish_mask.is_some();
+    let blemish_active = recipe.retouch.auto_blemish_removal.enabled && masks.blemish.is_some();
     if fs.skin_evenness > 1e-4 || blemish_active {
         graded = apply_frequency_separation(
             &graded,
             recipe,
-            skin_mask,
-            blemish_mask,
+            masks.skin,
+            masks.blemish,
             fs_radius,
         )?;
+    }
+
+    // Stage 2b: Semantic eye brightening & teeth whitening (driven by BiSeNet masks)
+    let eye_active = recipe.retouch.eye_brighten > 1e-4 && masks.eye.is_some();
+    let teeth_active = recipe.retouch.teeth_whiten > 1e-4 && masks.teeth.is_some();
+    if eye_active || teeth_active {
+        graded = apply_localized_feature_retouch(&graded, recipe, masks)?;
     }
 
     Ok(graded)
@@ -363,9 +422,93 @@ fn apply_frequency_separation(
     LinearImage::from_pixels(w, h, pixels)
 }
 
-/// Stage 3: Smooth inverse-warp liquify using localized Gaussian radial basis displacement.
+/// Stage 2b: Localized eye brightening (sclera/catchlight lift preserving dark pupils) and
+/// teeth whitening (warm/yellow cast neutralization + gentle luminance lift).
+fn apply_localized_feature_retouch(
+    src: &LinearImage,
+    recipe: &Recipe,
+    masks: &PatchMasks<'_>,
+) -> Result<LinearImage> {
+    let eye_strength = recipe.retouch.eye_brighten;
+    let teeth_strength = recipe.retouch.teeth_whiten;
+
+    let pixels: Vec<[f32; 4]> = src
+        .pixels
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &orig)| {
+            let mut r = orig[0];
+            let mut g = orig[1];
+            let mut b = orig[2];
+
+            // Eye brightening: protect dark pupils/lashes via luminance gate, lift sclera & catchlights
+            if eye_strength > 1e-4
+                && let Some(em) = masks.eye
+            {
+                let ew = em.data[idx];
+                if ew > 1e-3 {
+                    let y = linear_luma([r, g, b]);
+                    let sclera_gate = smoothstep(0.06, 0.28, y);
+                    let w = ew * sclera_gate * eye_strength;
+                    let gain = 1.0 + 0.35 * w;
+                    // Subtle desaturation removes reddish/tired veins in sclera
+                    let neutral = linear_luma([r * gain, g * gain, b * gain]);
+                    let desat = 0.25 * w;
+                    r = soft_shoulder(r * gain * (1.0 - desat) + neutral * desat);
+                    g = soft_shoulder(g * gain * (1.0 - desat) + neutral * desat);
+                    b = soft_shoulder(b * gain * (1.0 - desat) + neutral * desat);
+                }
+            }
+
+            // Teeth whitening: neutralize yellow hue cast and gently brighten mid-high tooth pixels
+            if teeth_strength > 1e-4
+                && let Some(tm) = masks.teeth
+            {
+                let tw = tm.data[idx];
+                if tw > 1e-3 {
+                    let y = linear_luma([r, g, b]);
+                    let tooth_gate = smoothstep(0.08, 0.30, y);
+                    let w = tw * tooth_gate * teeth_strength;
+                    let mut hsl = rgb_to_hsl([
+                        linear_to_srgb(r),
+                        linear_to_srgb(g),
+                        linear_to_srgb(b),
+                    ]);
+                    // Yellow-warm hue window (~18°..75°): attenuate saturation more strongly
+                    let yellow_w = if (15.0..=80.0).contains(&hsl[0]) {
+                        1.0
+                    } else {
+                        0.4
+                    };
+                    hsl[1] = (hsl[1] * (1.0 - 0.65 * w * yellow_w)).clamp(0.0, 1.0);
+                    hsl[2] = (hsl[2] + 0.12 * w).clamp(0.0, 1.0);
+                    let srgb = hsl_to_rgb(hsl);
+                    r = srgb_to_linear(srgb[0]);
+                    g = srgb_to_linear(srgb[1]);
+                    b = srgb_to_linear(srgb[2]);
+                }
+            }
+
+            [r, g, b, orig[3]]
+        })
+        .collect();
+
+    LinearImage::from_pixels(src.width, src.height, pixels)
+}
+
+#[inline]
+fn find_anchor(face: &FaceSummary, name: &str, fallback: [f32; 2]) -> [f32; 2] {
+    face.anchors
+        .iter()
+        .find(|a| a.name == name)
+        .map(|a| [a.position.x, a.position.y])
+        .unwrap_or(fallback)
+}
+
+/// Stage 3: Smooth inverse-warp liquify driven by canonical FaceMesh anchors (falling back to
+/// face bounding-box ratios when landmarks are unavailable).
 ///
-/// Inverse warping (`src = dst - disp`) avoids holes and naturally anchors backgrounds at zero
+/// Inverse warping (`src = dst + disp`) avoids holes and naturally anchors backgrounds at zero
 /// displacement outside the face's influence radius.
 fn apply_liquify(
     src: &LinearImage,
@@ -380,13 +523,50 @@ fn apply_liquify(
         return Ok(src.clone());
     }
 
+    // Pre-extract semantic anchors once per face so the per-pixel inner loop stays allocation-free
+    struct FaceWarpAnchors {
+        fw: f32,
+        fh: f32,
+        jaw_left: [f32; 2],
+        jaw_right: [f32; 2],
+        cheek_left: [f32; 2],
+        cheek_right: [f32; 2],
+        eye_left: [f32; 2],
+        eye_right: [f32; 2],
+        nose_left: [f32; 2],
+        nose_right: [f32; 2],
+    }
+
+    let prepared: Vec<FaceWarpAnchors> = target_faces
+        .iter()
+        .map(|face| {
+            let cx = face.bbox.x + face.bbox.width * 0.5;
+            let fw = face.bbox.width.max(1e-4);
+            let fh = face.bbox.height.max(1e-4);
+            let y0 = face.bbox.y;
+
+            FaceWarpAnchors {
+                fw,
+                fh,
+                jaw_left: find_anchor(face, "jaw_left", [cx - fw * 0.42, y0 + fh * 0.72]),
+                jaw_right: find_anchor(face, "jaw_right", [cx + fw * 0.42, y0 + fh * 0.72]),
+                cheek_left: find_anchor(face, "cheek_left", [cx - fw * 0.46, y0 + fh * 0.50]),
+                cheek_right: find_anchor(face, "cheek_right", [cx + fw * 0.46, y0 + fh * 0.50]),
+                eye_left: find_anchor(face, "left_eye_center", [cx - fw * 0.20, y0 + fh * 0.38]),
+                eye_right: find_anchor(face, "right_eye_center", [cx + fw * 0.20, y0 + fh * 0.38]),
+                nose_left: find_anchor(face, "nose_left_wing", [cx - fw * 0.11, y0 + fh * 0.58]),
+                nose_right: find_anchor(face, "nose_right_wing", [cx + fw * 0.11, y0 + fh * 0.58]),
+            }
+        })
+        .collect();
+
     let w = src.width as f32;
     let h = src.height as f32;
 
     let pixels: Vec<[f32; 4]> = (0..src.height)
         .into_par_iter()
         .flat_map_iter(|y| {
-            let faces_ref = &target_faces;
+            let faces_ref = &prepared;
             (0..src.width).map(move |x| {
                 let u = (x as f32 + 0.5) / w;
                 let v = (y as f32 + 0.5) / h;
@@ -394,47 +574,40 @@ fn apply_liquify(
                 let mut dv = 0.0f32;
 
                 for face in faces_ref {
-                    let cx = face.bbox.x + face.bbox.width * 0.5;
-                    let fw = face.bbox.width.max(1e-4);
-                    let fh = face.bbox.height.max(1e-4);
+                    let fw = face.fw;
+                    let fh = face.fh;
 
-                    // Jawline slimming: gently pull left/right lower cheek contours inward
+                    // Jawline slimming: pull left/right lower cheek contours inward toward midline
                     if liquify.jawline_slim.abs() > 1e-4 {
-                        let jaw_y = face.bbox.y + fh * 0.72;
-                        let rad_x = fw * 0.35;
-                        let rad_y = fh * 0.28;
-                        for side in [-1.0f32, 1.0f32] {
-                            let ax = cx + side * fw * 0.42;
-                            let dx = (u - ax) / rad_x;
-                            let dy = (v - jaw_y) / rad_y;
+                        let rad_x = fw * 0.32;
+                        let rad_y = fh * 0.26;
+                        for (side, anchor) in [(-1.0f32, face.jaw_left), (1.0f32, face.jaw_right)] {
+                            let dx = (u - anchor[0]) / rad_x;
+                            let dy = (v - anchor[1]) / rad_y;
                             let falloff = (-0.5 * (dx * dx + dy * dy)).exp();
-                            // Inverse warp: sampling slightly further outward pulls pixels inward
                             du += side * liquify.jawline_slim * fw * 0.055 * falloff;
                         }
                     }
 
                     // Cheekbone reduction: upper-mid cheek contour
                     if liquify.cheekbone_reduce.abs() > 1e-4 {
-                        let cheek_y = face.bbox.y + fh * 0.50;
-                        let rad_x = fw * 0.30;
+                        let rad_x = fw * 0.28;
                         let rad_y = fh * 0.22;
-                        for side in [-1.0f32, 1.0f32] {
-                            let ax = cx + side * fw * 0.46;
-                            let dx = (u - ax) / rad_x;
-                            let dy = (v - cheek_y) / rad_y;
+                        for (side, anchor) in [(-1.0f32, face.cheek_left), (1.0f32, face.cheek_right)]
+                        {
+                            let dx = (u - anchor[0]) / rad_x;
+                            let dy = (v - anchor[1]) / rad_y;
                             let falloff = (-0.5 * (dx * dx + dy * dy)).exp();
                             du += side * liquify.cheekbone_reduce * fw * 0.045 * falloff;
                         }
                     }
 
-                    // Eye enlargement: radial pinch in inverse coordinates
+                    // Eye enlargement: radial pinch in inverse coordinates centered on FaceMesh eyes
                     if liquify.eye_enlarge.abs() > 1e-4 {
-                        let eye_y = face.bbox.y + fh * 0.38;
-                        let rad = fw * 0.16;
-                        for side in [-1.0f32, 1.0f32] {
-                            let ex = cx + side * fw * 0.20;
-                            let dx = u - ex;
-                            let dy = v - eye_y;
+                        let rad = fw * 0.15;
+                        for anchor in [face.eye_left, face.eye_right] {
+                            let dx = u - anchor[0];
+                            let dy = v - anchor[1];
                             let r2 = (dx * dx + dy * dy) / (rad * rad);
                             if r2 < 3.0 {
                                 let falloff = (-0.5 * r2).exp();
@@ -442,6 +615,19 @@ fn apply_liquify(
                                 du -= dx * s;
                                 dv -= dy * s;
                             }
+                        }
+                    }
+
+                    // Nose wing slimming: gently pull left/right nasal alae inward
+                    if liquify.nose_slim.abs() > 1e-4 {
+                        let rad_x = fw * 0.11;
+                        let rad_y = fh * 0.12;
+                        for (side, anchor) in [(-1.0f32, face.nose_left), (1.0f32, face.nose_right)]
+                        {
+                            let dx = (u - anchor[0]) / rad_x;
+                            let dy = (v - anchor[1]) / rad_y;
+                            let falloff = (-0.5 * (dx * dx + dy * dy)).exp();
+                            du += side * liquify.nose_slim * fw * 0.032 * falloff;
                         }
                     }
                 }
@@ -454,6 +640,12 @@ fn apply_liquify(
         .collect();
 
     LinearImage::from_pixels(src.width, src.height, pixels)
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[inline]
@@ -518,5 +710,138 @@ mod tests {
             })
             .unwrap();
         assert!((out.pixels[0][0] - 0.2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn eye_brighten_and_teeth_whiten_respect_semantic_masks() {
+        let mut img = LinearImage::new(16, 16).unwrap();
+        // Warm yellowish-white pixel inside masks
+        for p in &mut img.pixels {
+            *p = [0.40, 0.36, 0.20, 1.0];
+        }
+
+        let skin_mask = MaskBuffer::filled(16, 16, 0.0).unwrap();
+        let mut eye_mask = MaskBuffer::filled(16, 16, 0.0).unwrap();
+        let mut teeth_mask = MaskBuffer::filled(16, 16, 0.0).unwrap();
+        // Top-left quadrant = eyes, bottom-right quadrant = teeth
+        for y in 0..8 {
+            for x in 0..8 {
+                eye_mask.data[(y * 16 + x) as usize] = 1.0;
+            }
+        }
+        for y in 8..16 {
+            for x in 8..16 {
+                teeth_mask.data[(y * 16 + x) as usize] = 1.0;
+            }
+        }
+
+        let analysis = luminars_vision::VisionAnalysis {
+            backend_name: "test".into(),
+            skin_mask,
+            eye_mask: Some(eye_mask),
+            teeth_mask: Some(teeth_mask),
+            blemish_mask: None,
+            blemish_count: 0,
+            faces: Vec::new(),
+        };
+
+        let mut recipe = Recipe::default();
+        recipe.retouch.eye_brighten = 0.8;
+        recipe.retouch.teeth_whiten = 0.8;
+
+        let out = CpuBackend
+            .render(&RenderInput {
+                image: &img,
+                recipe: &recipe,
+                analysis: Some(&analysis),
+                lut: None,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        // Eye region brightened
+        let eye_px = out.pixels[2 * 16 + 2];
+        assert!(linear_luma([eye_px[0], eye_px[1], eye_px[2]]) > linear_luma([0.40, 0.36, 0.20]));
+
+        // Teeth region neutralized yellow (blue channel increases relative to red) and brightened
+        let teeth_px = out.pixels[12 * 16 + 12];
+        assert!(teeth_px[2] > 0.24, "expected whiter teeth (higher B), got {:?}", teeth_px);
+
+        // Unmasked top-right quadrant unchanged
+        let bg_px = out.pixels[2 * 16 + 12];
+        assert!((bg_px[0] - 0.40).abs() < 1e-3);
+    }
+
+    #[test]
+    fn anchor_driven_liquify_warps_face_while_preserving_background() {
+        let mut img = LinearImage::new(32, 32).unwrap();
+        for y in 0..32 {
+            for x in 0..32 {
+                // Vertical stripe pattern so horizontal warp is clearly observable
+                let v = if x % 2 == 0 { 0.8 } else { 0.2 };
+                img.pixels[(y * 32 + x) as usize] = [v, v, v, 1.0];
+            }
+        }
+
+        let face = FaceSummary {
+            index: 0,
+            confidence: 0.99,
+            bbox: luminars_core::NormalizedRect {
+                x: 0.25,
+                y: 0.25,
+                width: 0.5,
+                height: 0.5,
+            },
+            area_ratio: 0.25,
+            pose_deg: Some([0.0, 0.0, 0.0]),
+            anchors: vec![
+                luminars_core::NamedAnchor {
+                    name: "jaw_left".into(),
+                    position: luminars_core::NormalizedPoint { x: 0.32, y: 0.62 },
+                },
+                luminars_core::NamedAnchor {
+                    name: "jaw_right".into(),
+                    position: luminars_core::NormalizedPoint { x: 0.68, y: 0.62 },
+                },
+                luminars_core::NamedAnchor {
+                    name: "nose_left_wing".into(),
+                    position: luminars_core::NormalizedPoint { x: 0.45, y: 0.52 },
+                },
+                luminars_core::NamedAnchor {
+                    name: "nose_right_wing".into(),
+                    position: luminars_core::NormalizedPoint { x: 0.55, y: 0.52 },
+                },
+            ],
+        };
+
+        let analysis = luminars_vision::VisionAnalysis {
+            backend_name: "test".into(),
+            skin_mask: MaskBuffer::filled(32, 32, 0.0).unwrap(),
+            eye_mask: None,
+            teeth_mask: None,
+            blemish_mask: None,
+            blemish_count: 0,
+            faces: vec![face],
+        };
+
+        let mut recipe = Recipe::default();
+        recipe.liquify.jawline_slim = 0.6;
+        recipe.liquify.nose_slim = 0.5;
+
+        let out = CpuBackend
+            .render(&RenderInput {
+                image: &img,
+                recipe: &recipe,
+                analysis: Some(&analysis),
+                lut: None,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        // Corner pixel far from face must remain unchanged (background lock)
+        assert!((out.pixels[0][0] - img.pixels[0][0]).abs() < 1e-3);
+        // Pixel right at jaw_left anchor (x=10, y=20) should have shifted
+        let idx = 20 * 32 + 10;
+        assert!((out.pixels[idx][0] - img.pixels[idx][0]).abs() > 0.01);
     }
 }

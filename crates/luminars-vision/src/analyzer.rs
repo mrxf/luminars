@@ -75,7 +75,7 @@ impl VisionProvider for HeuristicVisionProvider {
 }
 
 /// Detect isolated dark/reddish spots inside the skin mask using a small-scale DoG filter.
-fn detect_blemish_candidates(proxy: &LinearImage, skin_mask: &MaskBuffer) -> (MaskBuffer, usize) {
+pub(crate) fn detect_blemish_candidates(proxy: &LinearImage, skin_mask: &MaskBuffer) -> (MaskBuffer, usize) {
     let w = proxy.width as usize;
     let h = proxy.height as usize;
 

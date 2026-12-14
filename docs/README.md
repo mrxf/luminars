@@ -11,6 +11,7 @@
 - **历史迭代记录（Iterations）**
   - [迭代目录索引与路线图](iterations/README.md) — 所有历史迭代记录与后续演进规划。
   - [Iteration 001：方案深度评审与 Rust 基础框架搭建](iterations/001-architecture-and-foundation.md)
+  - [Iteration 002：接入 ONNX Runtime (`ort`)、BiSeNet 与 MediaPipe FaceMesh](iterations/002-onnx-bisenet-facemesh.md)
 
 ## 维护约定
 

@@ -64,6 +64,8 @@ enum Command {
     },
     /// Print the JSON Schema for Luminars Recipe files (for LLM Structured Outputs).
     Schema,
+    /// Inspect local ONNX model catalog availability, SHA256 digests, and active vision backend.
+    Models,
     /// Start the Model Context Protocol (MCP) JSON-RPC 2.0 server on stdin/stdout.
     Mcp,
 }
@@ -81,6 +83,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Schema => {
             println!("{}", serde_json::to_string_pretty(&Recipe::json_schema())?);
+        }
+        Command::Models => {
+            let engine = LuminarsEngine::with_defaults();
+            let status = engine.model_status();
+            println!("{}", serde_json::to_string_pretty(&status)?);
         }
         Command::Inspect { image } => {
             let engine = LuminarsEngine::with_defaults();

@@ -244,6 +244,8 @@ impl RenderBackend for WgpuBackend {
             || input.recipe.color.skin_tone.luminance.abs() > 1e-4
             || input.recipe.retouch.frequency_separation.skin_evenness > 1e-4
             || input.recipe.retouch.auto_blemish_removal.enabled
+            || input.recipe.retouch.eye_brighten > 1e-4
+            || input.recipe.retouch.teeth_whiten > 1e-4
             || !input.recipe.liquify.is_noop();
 
         if has_cpu_only_stages {

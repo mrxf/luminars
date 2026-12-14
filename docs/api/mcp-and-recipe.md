@@ -45,6 +45,9 @@
 # 导出 Recipe JSON Schema
 luminars schema
 
+# 查看 ONNX Runtime 特性、硬件 EP 配置及本地 BiSeNet/FaceMesh 模型与 SHA-256 状态
+luminars models
+
 # 图像定量体检（输出 JSON，含全局/肤色 CIE Lab、溢出比例、瑕疵候选与诊断建议）
 luminars inspect photo.jpg
 
@@ -77,6 +80,7 @@ luminars mcp
 | `batch_export` | 并行将定稿 Recipe 复刻至整组照片 | 第 1 张精修确认后批量导出 |
 | `get_recipe_schema` | 返回 Recipe 完整 JSON Schema | 首次构建结构化输出约束时 |
 | `validate_recipe` | 干跑校验候选 Recipe 参数合法性 | 渲染前快速自检 |
+| `list_models` | 查询 ONNX Runtime 特性、EP、活跃视觉后端与本地模型 SHA-256 状态 | 诊断当前是否启用 BiSeNet/FaceMesh 精度模式 |
 
 ### AI Agent 典型闭环工作流
 

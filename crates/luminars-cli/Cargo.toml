@@ -12,6 +12,11 @@ path = "src/main.rs"
 [features]
 default = []
 gpu = ["luminars-service/gpu"]
+onnx = ["luminars-service/onnx"]
+onnx-coreml = ["luminars-service/onnx-coreml"]
+onnx-cuda = ["luminars-service/onnx-cuda"]
+onnx-directml = ["luminars-service/onnx-directml"]
+onnx-dynamic = ["luminars-service/onnx-dynamic"]
 
 [dependencies]
 clap.workspace = true

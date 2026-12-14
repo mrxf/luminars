@@ -8,7 +8,10 @@ use luminars_core::{
 use luminars_render::{
     RenderBackend, RenderInput, RenderOptions, compose_before_after, create_best_backend,
 };
-use luminars_vision::{HeuristicVisionProvider, VisionProvider, build_inspection_report};
+use luminars_vision::{
+    ModelRegistry, ModelRegistryReport, VisionProvider, build_inspection_report,
+    create_best_vision_provider,
+};
 use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -103,26 +106,35 @@ pub struct LuminarsEngine {
     encoder: Arc<dyn ImageEncoder>,
     vision: Arc<dyn VisionProvider>,
     backend: Arc<dyn RenderBackend>,
+    registry: ModelRegistry,
     assets: AssetCache,
     luts: RwLock<HashMap<PathBuf, Arc<Lut3D>>>,
 }
 
 impl LuminarsEngine {
-    /// Construct an engine with the default raster I/O, heuristic vision provider,
+    /// Construct an engine with default raster I/O, best available vision provider
+    /// (ONNX BiSeNet + FaceMesh when `--features onnx` and models are present, else heuristic),
     /// and best available render backend (`wgpu` if enabled & available, else Rayon CPU).
     pub fn with_defaults() -> Self {
+        Self::with_model_registry(ModelRegistry::default_cache())
+    }
+
+    /// Construct an engine using an explicit [`ModelRegistry`] directory and EP configuration.
+    pub fn with_model_registry(registry: ModelRegistry) -> Self {
         let io = Arc::new(StandardImageIo);
+        let vision = create_best_vision_provider(&registry);
         Self {
             decoder: io.clone(),
             encoder: io,
-            vision: Arc::new(HeuristicVisionProvider),
+            vision,
             backend: create_best_backend(),
+            registry,
             assets: AssetCache::new(16),
             luts: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Construct an engine with custom pluggable providers (e.g., LibRaw decoder, ONNX BiSeNet/FaceMesh).
+    /// Construct an engine with custom pluggable providers (e.g., LibRaw decoder, custom ONNX session).
     pub fn with_components(
         decoder: Arc<dyn ImageDecoder>,
         encoder: Arc<dyn ImageEncoder>,
@@ -135,6 +147,7 @@ impl LuminarsEngine {
             encoder,
             vision,
             backend,
+            registry: ModelRegistry::default_cache(),
             assets: AssetCache::new(cache_capacity),
             luts: RwLock::new(HashMap::new()),
         }
@@ -146,6 +159,11 @@ impl LuminarsEngine {
 
     pub fn vision_backend_name(&self) -> &'static str {
         self.vision.name()
+    }
+
+    /// Report ONNX runtime feature status, configured Execution Provider, and local model catalog.
+    pub fn model_status(&self) -> ModelRegistryReport {
+        self.registry.inspect_status(self.vision.name())
     }
 
     /// Load or fetch cached proxy + semantic vision analysis for `path`.

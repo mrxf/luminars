@@ -8,6 +8,11 @@ description = "Stateful AI retouching service layer with asset/mask caching and 
 [features]
 default = []
 gpu = ["luminars-render/gpu"]
+onnx = ["luminars-vision/onnx"]
+onnx-coreml = ["luminars-vision/onnx-coreml"]
+onnx-cuda = ["luminars-vision/onnx-cuda"]
+onnx-directml = ["luminars-vision/onnx-directml"]
+onnx-dynamic = ["luminars-vision/onnx-dynamic"]
 
 [dependencies]
 luminars-core.workspace = true

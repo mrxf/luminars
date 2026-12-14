@@ -153,6 +153,11 @@ fn tool_definitions() -> Value {
             "name": "validate_recipe",
             "description": "Validate a candidate Recipe JSON against schema version and parameter bounds without running a render.",
             "inputSchema": serde_json::to_value(schema_for!(ValidateRecipeArgs)).unwrap()
+        },
+        {
+            "name": "list_models",
+            "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local BiSeNet/FaceMesh model availability & SHA256 status.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])
 }
@@ -197,6 +202,7 @@ fn handle_tool_call(engine: &LuminarsEngine, id: Value, params: Value) -> JsonRp
                     .map(|_| json!({ "valid": true }))
                     .map_err(|e| e.to_string())
             }),
+        "list_models" => serde_json::to_value(engine.model_status()).map_err(|e| e.to_string()),
         other => return err_resp(id, -32602, format!("Unknown tool: {other}")),
     };
 

@@ -7,13 +7,10 @@
 | 编号 | 日期 | 标题 | 状态 | 核心交付 |
 | --- | --- | --- | --- | --- |
 | [001](001-architecture-and-foundation.md) | 2026-12-14 | 方案深度评审与 Rust 基础框架搭建 | 已完成 | 5-crate Workspace、线性色彩引擎、O(N) 引导滤波、分块 CPU/GPU 渲染管线、`AssetCache`、CLI 与 MCP Server |
+| [002](002-onnx-bisenet-facemesh.md) | 2026-12-14 | 接入 ONNX Runtime (`ort`)、BiSeNet 与 MediaPipe FaceMesh | 已完成 | `OnnxVisionProvider` 两阶段串联推理、19 类语义软 Mask、468 点 3D 姿态与锚点、SHA-256 校验、眼部/牙齿/精准液化联动、`models` / `list_models` |
 
 ## 规划中的后续迭代（Roadmap）
 
-- **Iteration 002 — ONNX Runtime (`ort`) 语义分割与人脸关键点集成**
-  - 在 `luminars-vision` 增加 `onnx` feature；
-  - 接入 BiSeNet（皮肤/眼睛/眉毛/嘴唇/头发精确 Mask）与 MediaPipe FaceMesh / InsightFace 关键点；
-  - 实现模型按需拉取与 SHA256 校验，激活高精度人脸液化与眼部/牙齿局部增强。
 - **Iteration 003 — WGSL Compute Shader 全管线对齐与像素级回归测试**
   - 将 3D LUT、肤色定向 HSL、可分离 Guided Filter 高低频磨皮、反向位移场液化移植到 `luminars-render/src/shaders/`；
   - 建立 `WgpuBackend` vs `CpuBackend` 像素级一致性测试基准（误差阈值 `< 1e-3`）与 60MP 性能 Benchmark。

@@ -3,8 +3,22 @@ name = "luminars-vision"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Proxy-resolution CV analysis, edge-aware Guided Filter mask upsampling, and ONNX provider hooks"
+description = "Proxy-resolution CV analysis, edge-aware Guided Filter mask upsampling, and ONNX Runtime (BiSeNet + FaceMesh) provider"
+
+[features]
+default = []
+onnx = ["dep:ort", "dep:ndarray"]
+onnx-coreml = ["onnx", "ort/coreml"]
+onnx-cuda = ["onnx", "ort/cuda"]
+onnx-directml = ["onnx", "ort/directml"]
+onnx-dynamic = ["onnx", "ort/load-dynamic"]
 
 [dependencies]
 luminars-core.workspace = true
+schemars.workspace = true
 serde.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+ndarray = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }

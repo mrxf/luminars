@@ -1,14 +1,23 @@
-//! ONNX model registry & execution-provider configuration scaffold.
+//! ONNX Runtime (`ort`) model registry, SHA256 integrity verification, and
+//! [`OnnxVisionProvider`] (BiSeNet 19-class face parsing + MediaPipe FaceMesh 468-pt).
 //!
-//! Designed so pretrained lightweight ONNX models (BiSeNet CelebAMask-HQ, MediaPipe
-//! FaceMesh 468-pt, LaMa inpainting) are loaded lazily from a local cache directory
-//! rather than embedded into the Rust binary.
+//! Pretrained lightweight ONNX models are stored externally in `$LUMINARS_MODEL_DIR`
+//! (default `.luminars/models`) and loaded lazily at runtime. When compiled without
+//! `--features onnx` or when no model files are present locally, [`create_best_vision_provider`]
+//! transparently falls back to [`crate::HeuristicVisionProvider`].
 
+use crate::analyzer::HeuristicVisionProvider;
+use crate::traits::VisionProvider;
+use luminars_core::{LuminarsError, Result};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Preferred hardware execution provider for ONNX Runtime (`ort`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionProvider {
     /// Automatically choose CoreML (macOS), DirectML/CUDA (Windows/Linux), or CPU.
@@ -19,17 +28,37 @@ pub enum ExecutionProvider {
     Cpu,
 }
 
+impl ExecutionProvider {
+    pub fn from_env() -> Self {
+        match std::env::var("LUMINARS_ONNX_EP")
+            .ok()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("coreml") => Self::CoreMl,
+            Some("directml") | Some("dml") => Self::DirectMl,
+            Some("cuda") => Self::Cuda,
+            Some("cpu") => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Declarative descriptor for an external ONNX model artifact.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ModelSpec {
     pub id: String,
     pub task: ModelTask,
     pub filename: String,
     pub input_size: (u32, u32),
+    /// Optional lowercase hex SHA256 digest checked prior to session loading.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Short description of expected input/output contract.
+    pub contract_note: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTask {
     FaceParsing,
@@ -37,11 +66,38 @@ pub enum ModelTask {
     BlemishInpainting,
 }
 
-/// Manages local model paths (`$LUMINARS_MODEL_DIR` or `~/.cache/luminars/models`).
+/// Per-model local availability and integrity report.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ModelStatus {
+    pub id: String,
+    pub task: ModelTask,
+    pub path: String,
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256_actual: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256_verified: Option<bool>,
+    pub contract_note: String,
+}
+
+/// Summary of the ONNX runtime configuration and model catalog status.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ModelRegistryReport {
+    pub onnx_feature_enabled: bool,
+    pub root_dir: String,
+    pub execution_provider: ExecutionProvider,
+    pub active_vision_backend: String,
+    pub models: Vec<ModelStatus>,
+}
+
+/// Manages local model paths (`$LUMINARS_MODEL_DIR` or `.luminars/models`).
 #[derive(Debug, Clone)]
 pub struct ModelRegistry {
     pub root_dir: PathBuf,
     pub provider: ExecutionProvider,
+    pub catalog: Vec<ModelSpec>,
 }
 
 impl ModelRegistry {
@@ -51,7 +107,16 @@ impl ModelRegistry {
             .unwrap_or_else(|| PathBuf::from(".luminars/models"));
         Self {
             root_dir,
-            provider: ExecutionProvider::Auto,
+            provider: ExecutionProvider::from_env(),
+            catalog: Self::recommended_catalog(),
+        }
+    }
+
+    pub fn with_dir(root_dir: impl Into<PathBuf>, provider: ExecutionProvider) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            provider,
+            catalog: Self::recommended_catalog(),
         }
     }
 
@@ -64,6 +129,9 @@ impl ModelRegistry {
                 filename: "bisenet_face_parsing_512.onnx".into(),
                 input_size: (512, 512),
                 sha256: None,
+                contract_note:
+                    "Input: [1,3,512,512] or [1,512,512,3] ImageNet-normalized RGB; Output: [1,19,H,W] CelebAMask-HQ logits"
+                        .into(),
             },
             ModelSpec {
                 id: "mediapipe-facemesh-468".into(),
@@ -71,6 +139,9 @@ impl ModelRegistry {
                 filename: "face_landmark_468.onnx".into(),
                 input_size: (192, 192),
                 sha256: None,
+                contract_note:
+                    "Input: [1,192,192,3] or [1,3,192,192] [0,1] RGB; Output: >=1404 floats (468x3 landmarks) + optional confidence"
+                        .into(),
             },
             ModelSpec {
                 id: "lama-inpaint-512".into(),
@@ -78,8 +149,15 @@ impl ModelRegistry {
                 filename: "lama_fp16_512.onnx".into(),
                 input_size: (512, 512),
                 sha256: None,
+                contract_note:
+                    "Optional future inpainting model: Input RGB + binary mask [1,1,512,512]"
+                        .into(),
             },
         ]
+    }
+
+    pub fn find_task(&self, task: ModelTask) -> Option<&ModelSpec> {
+        self.catalog.iter().find(|m| m.task == task)
     }
 
     pub fn resolve_path(&self, spec: &ModelSpec) -> PathBuf {
@@ -88,5 +166,571 @@ impl ModelRegistry {
 
     pub fn is_available(&self, spec: &ModelSpec) -> bool {
         self.resolve_path(spec).is_file()
+    }
+
+    /// Inspect local model availability and verify SHA256 digests when configured.
+    pub fn inspect_status(&self, active_vision_backend: &str) -> ModelRegistryReport {
+        let models = self
+            .catalog
+            .iter()
+            .map(|spec| {
+                let path = self.resolve_path(spec);
+                let exists = path.is_file();
+                let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                let (sha256_actual, sha256_verified) = if exists {
+                    match compute_file_sha256(&path) {
+                        Ok(actual) => {
+                            let verified = spec
+                                .sha256
+                                .as_deref()
+                                .map(|expected| expected.eq_ignore_ascii_case(&actual));
+                            (Some(actual), verified)
+                        }
+                        Err(_) => (None, Some(false)),
+                    }
+                } else {
+                    (None, None)
+                };
+
+                ModelStatus {
+                    id: spec.id.clone(),
+                    task: spec.task,
+                    path: path.display().to_string(),
+                    exists,
+                    size_bytes,
+                    sha256_actual,
+                    sha256_verified,
+                    contract_note: spec.contract_note.clone(),
+                }
+            })
+            .collect();
+
+        ModelRegistryReport {
+            onnx_feature_enabled: cfg!(feature = "onnx"),
+            root_dir: self.root_dir.display().to_string(),
+            execution_provider: self.provider,
+            active_vision_backend: active_vision_backend.to_string(),
+            models,
+        }
+    }
+}
+
+/// Stream a file through SHA-256 and return its lowercase hex digest.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path).map_err(|source| LuminarsError::Io {
+        path: Some(path.to_path_buf()),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| LuminarsError::Io {
+            path: Some(path.to_path_buf()),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Verify a model file against an optional expected SHA-256 hex digest.
+pub fn verify_model_sha256(path: &Path, expected: Option<&str>) -> Result<()> {
+    let Some(expected_hex) = expected else {
+        return Ok(());
+    };
+    let actual = compute_file_sha256(path)?;
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        return Err(LuminarsError::Vision(format!(
+            "SHA256 mismatch for {}: expected {expected_hex}, got {actual}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Select the strongest available [`VisionProvider`].
+///
+/// When compiled with `--features onnx` and at least one of BiSeNet or FaceMesh exists
+/// under `registry`, initializes [`OnnxVisionProvider`]. Otherwise transparently falls
+/// back to [`HeuristicVisionProvider`].
+pub fn create_best_vision_provider(registry: &ModelRegistry) -> Arc<dyn VisionProvider> {
+    #[cfg(feature = "onnx")]
+    {
+        match runtime::OnnxVisionProvider::try_from_registry(registry) {
+            Ok(Some(provider)) => {
+                tracing::info!(
+                    backend = provider.name(),
+                    model_dir = %registry.root_dir.display(),
+                    ep = ?registry.provider,
+                    "initialized ONNX Runtime vision provider"
+                );
+                return Arc::new(provider);
+            }
+            Ok(None) => {
+                tracing::info!(
+                    model_dir = %registry.root_dir.display(),
+                    "no local ONNX models found; using built-in heuristic vision provider"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    model_dir = %registry.root_dir.display(),
+                    "failed to initialize ONNX vision provider; falling back to heuristic provider"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(feature = "onnx"))]
+    tracing::debug!(
+        model_dir = %registry.root_dir.display(),
+        "compiled without `onnx` feature; using built-in heuristic vision provider"
+    );
+
+    Arc::new(HeuristicVisionProvider)
+}
+
+#[cfg(feature = "onnx")]
+pub mod runtime {
+    use super::*;
+    use crate::analyzer::{HeuristicVisionProvider, detect_blemish_candidates};
+    use crate::bisenet::{TensorLayout, postprocess_bisenet, preprocess_bisenet};
+    use crate::facemesh::{
+        FaceMeshNorm, FaceRoiCrop, postprocess_facemesh, preprocess_facemesh,
+    };
+    use crate::traits::VisionAnalysis;
+    use luminars_core::{FaceSummary, LinearImage};
+    use ort::environment::Environment;
+    use ort::ep::{self, ExecutionProviderDispatch};
+    use ort::session::Session;
+    use ort::session::builder::GraphOptimizationLevel;
+    use ort::value::{TensorRef, ValueType};
+    use std::sync::{Mutex, OnceLock};
+
+    static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+
+    fn shared_ort_env() -> Result<&'static Environment> {
+        if let Some(env) = ORT_ENV.get() {
+            return Ok(env);
+        }
+        let env = ort::init()
+            .with_name("luminars")
+            .build()
+            .map_err(|e| LuminarsError::Vision(format!("failed to init ONNX Runtime env: {e}")))?;
+        let _ = ORT_ENV.set(env);
+        Ok(ORT_ENV.get().expect("ORT_ENV initialized"))
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct InputShapeSpec {
+        width: u32,
+        height: u32,
+        layout: TensorLayout,
+    }
+
+    struct LoadedModel {
+        session: Mutex<Session>,
+        input: InputShapeSpec,
+    }
+
+    /// Production ONNX Runtime vision provider chaining BiSeNet face parsing and
+    /// 2-stage MediaPipe FaceMesh 468-landmark detection.
+    pub struct OnnxVisionProvider {
+        bisenet: Option<LoadedModel>,
+        facemesh: Option<LoadedModel>,
+        fallback: HeuristicVisionProvider,
+    }
+
+    impl OnnxVisionProvider {
+        /// Load any available BiSeNet / FaceMesh models from `registry`.
+        /// Returns `Ok(None)` if neither model file exists on disk.
+        pub fn try_from_registry(registry: &ModelRegistry) -> Result<Option<Self>> {
+            let bisenet = match registry.find_task(ModelTask::FaceParsing) {
+                Some(spec) if registry.is_available(spec) => {
+                    let path = registry.resolve_path(spec);
+                    verify_model_sha256(&path, spec.sha256.as_deref())?;
+                    Some(load_session(&path, spec.input_size, TensorLayout::Nchw, registry.provider)?)
+                }
+                _ => None,
+            };
+
+            let facemesh = match registry.find_task(ModelTask::FaceLandmarks) {
+                Some(spec) if registry.is_available(spec) => {
+                    let path = registry.resolve_path(spec);
+                    verify_model_sha256(&path, spec.sha256.as_deref())?;
+                    Some(load_session(&path, spec.input_size, TensorLayout::Nhwc, registry.provider)?)
+                }
+                _ => None,
+            };
+
+            if bisenet.is_none() && facemesh.is_none() {
+                return Ok(None);
+            }
+
+            Ok(Some(Self {
+                bisenet,
+                facemesh,
+                fallback: HeuristicVisionProvider,
+            }))
+        }
+
+        /// Load explicitly from individual ONNX file paths (useful in custom integrations and tests).
+        pub fn from_paths(
+            bisenet_path: Option<&Path>,
+            facemesh_path: Option<&Path>,
+            provider: ExecutionProvider,
+        ) -> Result<Self> {
+            let bisenet = match bisenet_path {
+                Some(p) => Some(load_session(p, (512, 512), TensorLayout::Nchw, provider)?),
+                None => None,
+            };
+            let facemesh = match facemesh_path {
+                Some(p) => Some(load_session(p, (192, 192), TensorLayout::Nhwc, provider)?),
+                None => None,
+            };
+            if bisenet.is_none() && facemesh.is_none() {
+                return Err(LuminarsError::Vision(
+                    "OnnxVisionProvider requires at least one of BiSeNet or FaceMesh model paths"
+                        .into(),
+                ));
+            }
+            Ok(Self {
+                bisenet,
+                facemesh,
+                fallback: HeuristicVisionProvider,
+            })
+        }
+
+        fn run_bisenet(
+            model: &LoadedModel,
+            proxy: &LinearImage,
+        ) -> Result<crate::bisenet::BiSeNetMasks> {
+            let buf = preprocess_bisenet(proxy, model.input.width, model.input.height, model.input.layout)?;
+            let shape = match model.input.layout {
+                TensorLayout::Nchw => {
+                    [1usize, 3, model.input.height as usize, model.input.width as usize]
+                }
+                TensorLayout::Nhwc => {
+                    [1usize, model.input.height as usize, model.input.width as usize, 3]
+                }
+            };
+            let array = ndarray::Array4::from_shape_vec(shape, buf)
+                .map_err(|e| LuminarsError::Vision(format!("BiSeNet tensor shape error: {e}")))?;
+
+            let mut guard = model
+                .session
+                .lock()
+                .map_err(|_| LuminarsError::Vision("BiSeNet session mutex poisoned".into()))?;
+            let input_val = TensorRef::from_array_view(array.view())
+                .map_err(|e| LuminarsError::Vision(format!("BiSeNet TensorRef error: {e}")))?;
+            let outputs = guard
+                .run(ort::inputs![input_val])
+                .map_err(|e| LuminarsError::Vision(format!("BiSeNet inference failed: {e}")))?;
+
+            let (out_shape, out_data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| LuminarsError::Vision(format!("BiSeNet output extract failed: {e}")))?;
+
+            let dims: Vec<usize> = out_shape.iter().map(|&d| d.max(0) as usize).collect();
+            if dims.len() != 4 {
+                return Err(LuminarsError::Vision(format!(
+                    "expected 4D BiSeNet output logits, got shape {dims:?}"
+                )));
+            }
+
+            // Detect NCHW [1, C, H, W] vs NHWC [1, H, W, C]
+            let (classes, out_h, out_w, out_layout) = if dims[1] <= 32 && dims[2] >= 4 && dims[3] >= 4 {
+                (dims[1], dims[2] as u32, dims[3] as u32, TensorLayout::Nchw)
+            } else {
+                (dims[3], dims[1] as u32, dims[2] as u32, TensorLayout::Nhwc)
+            };
+
+            postprocess_bisenet(out_data, classes, out_w, out_h, out_layout, proxy)
+        }
+
+        fn run_facemesh(
+            model: &LoadedModel,
+            proxy: &LinearImage,
+            roi: FaceRoiCrop,
+        ) -> Result<Option<FaceSummary>> {
+            let buf = preprocess_facemesh(
+                proxy,
+                roi,
+                model.input.width,
+                model.input.height,
+                model.input.layout,
+                FaceMeshNorm::ZeroToOne,
+            )?;
+            let shape = match model.input.layout {
+                TensorLayout::Nchw => {
+                    [1usize, 3, model.input.height as usize, model.input.width as usize]
+                }
+                TensorLayout::Nhwc => {
+                    [1usize, model.input.height as usize, model.input.width as usize, 3]
+                }
+            };
+            let array = ndarray::Array4::from_shape_vec(shape, buf)
+                .map_err(|e| LuminarsError::Vision(format!("FaceMesh tensor shape error: {e}")))?;
+
+            let mut guard = model
+                .session
+                .lock()
+                .map_err(|_| LuminarsError::Vision("FaceMesh session mutex poisoned".into()))?;
+            let input_val = TensorRef::from_array_view(array.view())
+                .map_err(|e| LuminarsError::Vision(format!("FaceMesh TensorRef error: {e}")))?;
+            let outputs = guard
+                .run(ort::inputs![input_val])
+                .map_err(|e| LuminarsError::Vision(format!("FaceMesh inference failed: {e}")))?;
+
+            // Locate landmark tensor (>= 1404 floats) and optional scalar confidence tensor
+            let mut landmarks_vec: Option<Vec<f32>> = None;
+            let mut confidence_logit: Option<f32> = None;
+
+            for idx in 0..outputs.len() {
+                if let Ok((_, data)) = outputs[idx].try_extract_tensor::<f32>() {
+                    if data.len() >= crate::facemesh::FACEMESH_NUM_LANDMARKS * 3
+                        && landmarks_vec.is_none()
+                    {
+                        landmarks_vec = Some(data.to_vec());
+                    } else if data.len() == 1 && confidence_logit.is_none() {
+                        confidence_logit = Some(data[0]);
+                    }
+                }
+            }
+
+            let raw_landmarks = landmarks_vec.ok_or_else(|| {
+                LuminarsError::Vision(
+                    "FaceMesh model produced no output tensor with >= 1404 landmark floats".into(),
+                )
+            })?;
+
+            postprocess_facemesh(
+                &raw_landmarks,
+                confidence_logit,
+                roi,
+                model.input.width,
+                model.input.height,
+                0,
+            )
+        }
+    }
+
+    impl VisionProvider for OnnxVisionProvider {
+        fn name(&self) -> &'static str {
+            match (&self.bisenet, &self.facemesh) {
+                (Some(_), Some(_)) => "onnx-bisenet+facemesh",
+                (Some(_), None) => "onnx-bisenet",
+                (None, Some(_)) => "onnx-facemesh",
+                (None, None) => "onnx-empty",
+            }
+        }
+
+        fn analyze_proxy(&self, proxy: &LinearImage) -> Result<VisionAnalysis> {
+            // Stage 1: Semantic face parsing via BiSeNet (or heuristic skin fallback)
+            let (skin_mask, eye_mask, teeth_mask, coarse_face_bbox) =
+                if let Some(bisenet) = &self.bisenet {
+                    let parsed = Self::run_bisenet(bisenet, proxy)?;
+                    (
+                        parsed.skin_mask,
+                        Some(parsed.eye_mask),
+                        Some(parsed.teeth_mask),
+                        parsed.face_bbox,
+                    )
+                } else {
+                    let heur = self.fallback.analyze_proxy(proxy)?;
+                    (heur.skin_mask, heur.eye_mask, heur.teeth_mask, None)
+                };
+
+            // Stage 2: 2-stage ROI-cropped FaceMesh 468-pt landmarks
+            let mut faces = Vec::new();
+            if let Some(facemesh) = &self.facemesh {
+                let roi = match coarse_face_bbox {
+                    Some(bbox) => FaceRoiCrop::from_face_bbox(bbox, proxy.width, proxy.height),
+                    None => FaceRoiCrop::full_frame(),
+                };
+                if let Some(face) = Self::run_facemesh(facemesh, proxy, roi)? {
+                    faces.push(face);
+                }
+            } else if let Some(bbox) = coarse_face_bbox {
+                // Even without FaceMesh, BiSeNet yields an accurate face bounding box
+                faces.push(FaceSummary {
+                    index: 0,
+                    confidence: 0.9,
+                    bbox,
+                    area_ratio: bbox.width * bbox.height,
+                    pose_deg: None,
+                    anchors: Vec::new(),
+                });
+            }
+
+            // Stage 3: Isolated blemish detection strictly inside the semantic skin mask
+            let (blemish_mask, blemish_count) = detect_blemish_candidates(proxy, &skin_mask);
+
+            Ok(VisionAnalysis {
+                backend_name: self.name().to_string(),
+                skin_mask,
+                eye_mask,
+                teeth_mask,
+                blemish_mask: Some(blemish_mask),
+                blemish_count,
+                faces,
+            })
+        }
+    }
+
+    fn build_execution_providers(ep_pref: ExecutionProvider) -> Vec<ExecutionProviderDispatch> {
+        let mut eps = Vec::new();
+        match ep_pref {
+            ExecutionProvider::Auto => {
+                #[cfg(feature = "onnx-coreml")]
+                eps.push(ep::CoreML::default().build());
+                #[cfg(feature = "onnx-directml")]
+                eps.push(ep::DirectML::default().build());
+                #[cfg(feature = "onnx-cuda")]
+                eps.push(ep::CUDA::default().build());
+                eps.push(ep::CPU::default().build());
+            }
+            ExecutionProvider::CoreMl => {
+                #[cfg(feature = "onnx-coreml")]
+                eps.push(ep::CoreML::default().build());
+                eps.push(ep::CPU::default().build());
+            }
+            ExecutionProvider::DirectMl => {
+                #[cfg(feature = "onnx-directml")]
+                eps.push(ep::DirectML::default().build());
+                eps.push(ep::CPU::default().build());
+            }
+            ExecutionProvider::Cuda => {
+                #[cfg(feature = "onnx-cuda")]
+                eps.push(ep::CUDA::default().build());
+                eps.push(ep::CPU::default().build());
+            }
+            ExecutionProvider::Cpu => {
+                eps.push(ep::CPU::default().build());
+            }
+        }
+        eps
+    }
+
+    fn load_session(
+        path: &Path,
+        fallback_size: (u32, u32),
+        fallback_layout: TensorLayout,
+        ep_pref: ExecutionProvider,
+    ) -> Result<LoadedModel> {
+        let env = shared_ort_env()?;
+        let eps = build_execution_providers(ep_pref);
+        let session = Session::builder(env)
+            .map_err(|e| LuminarsError::Vision(format!("SessionBuilder init error: {e}")))?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| LuminarsError::Vision(format!("SessionBuilder opt error: {e}")))?
+            .with_execution_providers(eps)
+            .map_err(|e| LuminarsError::Vision(format!("SessionBuilder EP error: {e}")))?
+            .commit_from_file(path)
+            .map_err(|e| {
+                LuminarsError::Vision(format!(
+                    "failed to load ONNX model {}: {e}",
+                    path.display()
+                ))
+            })?;
+
+        let input = inspect_input_spec(&session, fallback_size, fallback_layout);
+        tracing::info!(
+            model = %path.display(),
+            input_w = input.width,
+            input_h = input.height,
+            layout = ?input.layout,
+            "loaded ONNX session"
+        );
+        Ok(LoadedModel {
+            session: Mutex::new(session),
+            input,
+        })
+    }
+
+    fn inspect_input_spec(
+        session: &Session,
+        fallback_size: (u32, u32),
+        fallback_layout: TensorLayout,
+    ) -> InputShapeSpec {
+        let Some(outlet) = session.inputs().first() else {
+            return InputShapeSpec {
+                width: fallback_size.0,
+                height: fallback_size.1,
+                layout: fallback_layout,
+            };
+        };
+
+        if let ValueType::Tensor { shape, .. } = outlet.dtype()
+            && shape.len() == 4
+        {
+            let d1 = shape[1];
+            let d2 = shape[2];
+            let d3 = shape[3];
+            if d1 == 3 {
+                let h = if d2 > 0 { d2 as u32 } else { fallback_size.1 };
+                let w = if d3 > 0 { d3 as u32 } else { fallback_size.0 };
+                return InputShapeSpec {
+                    width: w,
+                    height: h,
+                    layout: TensorLayout::Nchw,
+                };
+            }
+            if d3 == 3 {
+                let h = if d1 > 0 { d1 as u32 } else { fallback_size.1 };
+                let w = if d2 > 0 { d2 as u32 } else { fallback_size.0 };
+                return InputShapeSpec {
+                    width: w,
+                    height: h,
+                    layout: TensorLayout::Nhwc,
+                };
+            }
+        }
+
+        InputShapeSpec {
+            width: fallback_size.0,
+            height: fallback_size.1,
+            layout: fallback_layout,
+        }
+    }
+}
+
+#[cfg(feature = "onnx")]
+pub use runtime::OnnxVisionProvider;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_verification_matches_and_rejects_mismatch() {
+        let tmp = std::env::temp_dir().join(format!("luminars_sha_{}.bin", std::process::id()));
+        std::fs::write(&tmp, b"luminars-onnx-test").unwrap();
+
+        let digest = compute_file_sha256(&tmp).unwrap();
+        assert_eq!(digest.len(), 64);
+        verify_model_sha256(&tmp, Some(&digest)).unwrap();
+        assert!(verify_model_sha256(&tmp, Some("0000deadbeef")).is_err());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn model_registry_reports_missing_models_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("luminars_reg_{}", std::process::id()));
+        let reg = ModelRegistry::with_dir(&tmp, ExecutionProvider::Cpu);
+        let report = reg.inspect_status("heuristic-lab-ycbcr-v1");
+        assert_eq!(report.models.len(), 3);
+        assert!(report.models.iter().all(|m| !m.exists));
     }
 }
