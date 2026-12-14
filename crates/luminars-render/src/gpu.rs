@@ -59,7 +59,7 @@ struct ColorUniforms {
     height: u32,
 
     grading_balance: f32,
-    _pad0: f32,
+    lut_skin_protect: f32,
     _pad1: f32,
     _pad2: f32,
 
@@ -1010,7 +1010,7 @@ impl WgpuBackend {
             width: w,
             height: h,
             grading_balance: cg.balance,
-            _pad0: 0.0,
+            lut_skin_protect: color.lut_skin_protect,
             _pad1: 0.0,
             _pad2: 0.0,
             lut_domain_min: dom_min,

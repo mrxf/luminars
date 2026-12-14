@@ -1,5 +1,6 @@
 pub mod analyzer;
 pub mod bisenet;
+pub mod color_match;
 pub mod facemesh;
 pub mod mask_ops;
 pub mod onnx;
@@ -9,6 +10,10 @@ pub use analyzer::{HeuristicVisionProvider, build_inspection_report};
 pub use bisenet::{
     BISENET_NUM_CLASSES, BiSeNetMasks, CelebAClass, TensorLayout, postprocess_bisenet,
     preprocess_bisenet,
+};
+pub use color_match::{
+    ColorMatchConfig, ColorMatchMode, ColorMatchOutput, ColorStyleSummary,
+    distill_lut_from_image_pair, match_color_style, summarize_color_style,
 };
 pub use facemesh::{
     FACEMESH_NUM_LANDMARKS, FaceMeshNorm, FaceRoiCrop, landmark_idx, postprocess_facemesh,

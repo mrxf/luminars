@@ -145,3 +145,115 @@ fn comparison_applies_matching_crop_and_flip_to_both_sides() {
     }
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn end_to_end_color_match_exports_cube_recipe_and_renders() {
+    use luminars_core::{ImageDecoder, Lut3D};
+    use luminars_service::{ColorMatchConfig, ColorMatchMode, MatchColorRequest};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "luminars_color_match_e2e_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Source portrait: neutral/warm skin + dark neutral background
+    let src_path = tmp.join("source_portrait.png");
+    create_synthetic_portrait(&src_path);
+
+    // Reference portrait: stylized cool teal environment + glowing golden skin
+    let ref_path = tmp.join("reference_style.png");
+    {
+        let w = 240u32;
+        let h = 240u32;
+        let mut ref_img = LinearImage::new(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                let dx = x as f32 - 120.0;
+                let dy = y as f32 - 120.0;
+                let dist = (dx * dx + dy * dy).sqrt();
+                ref_img.pixels[idx] = if dist < 70.0 {
+                    // Warm luminous portrait skin
+                    [0.44, 0.27, 0.16, 1.0]
+                } else {
+                    // Moody cool teal film shadows
+                    [0.03, 0.12, 0.22, 1.0]
+                };
+            }
+        }
+        StandardImageIo
+            .encode_path(&ref_img, &ref_path, OutputFormat::Png8)
+            .unwrap();
+    }
+
+    let lut_path = tmp.join("matched_style.cube");
+    let recipe_path = tmp.join("matched_recipe.json");
+    let out_compare = tmp.join("matched_compare.jpg");
+
+    let engine = LuminarsEngine::with_defaults();
+    let res = engine
+        .match_color(&MatchColorRequest {
+            source_path: src_path.clone(),
+            reference_path: ref_path.clone(),
+            config: ColorMatchConfig {
+                mode: ColorMatchMode::OptimalTransport,
+                strength: 0.90,
+                skin_protect: 0.65,
+                preserve_luma: 0.20,
+                lut_size: 17,
+                smooth_iterations: 1,
+            },
+            out_lut_path: Some(lut_path.clone()),
+            out_recipe_path: Some(recipe_path.clone()),
+            output_image_path: Some(out_compare.clone()),
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: true,
+        })
+        .unwrap();
+
+    assert_eq!(res.backend_used, "oklab-dual-domain-ot-v1");
+    assert!(res.dual_domain_portrait);
+    assert_eq!(res.lut_size, 17);
+    assert!(lut_path.is_file());
+    assert!(recipe_path.is_file());
+    assert!(out_compare.is_file());
+    assert!(res.rendered.is_some());
+    assert_eq!(res.rendered.as_ref().unwrap().width, 240 * 2 + 4);
+    assert!((res.recipe.color.lut_skin_protect - 0.65).abs() < 1e-5);
+    assert!(res.reference_style.reference_skin_coverage > 0.15);
+
+    // Exported .cube LUT parses cleanly and is valid
+    let parsed_lut = Lut3D::from_cube_file(&lut_path).unwrap();
+    assert_eq!(parsed_lut.size, 17);
+
+    // Exported Recipe JSON deserializes, validates, and renders cleanly via apply_recipe
+    let loaded_recipe: Recipe =
+        serde_json::from_str(&std::fs::read_to_string(&recipe_path).unwrap()).unwrap();
+    loaded_recipe.validate().unwrap();
+    let applied_out = tmp.join("applied_from_recipe.png");
+    let apply_res = engine
+        .apply_recipe(&ApplyRequest {
+            input_path: src_path,
+            output_path: applied_out.clone(),
+            recipe: loaded_recipe,
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: false,
+        })
+        .unwrap();
+    assert!(apply_res.cache_hit);
+
+    let decoded = StandardImageIo.decode_path(&applied_out).unwrap();
+    assert_eq!((decoded.width, decoded.height), (240, 240));
+
+    // Background corner should shift clearly toward cool teal (B > R)
+    let corner = decoded.pixels[5 * 240 + 5];
+    assert!(
+        corner[2] > corner[0] + 0.03,
+        "expected matched background corner to shift cool teal (B > R), got {corner:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

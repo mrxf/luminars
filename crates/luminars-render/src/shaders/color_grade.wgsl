@@ -35,7 +35,7 @@ struct ColorUniforms {
     height: u32,
 
     grading_balance: f32,
-    _pad0: f32,
+    lut_skin_protect: f32,
     _pad1: f32,
     _pad2: f32,
 
@@ -357,10 +357,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
-    // 11. Optional 3D LUT trilinear interpolation
+    // 11. Optional 3D LUT trilinear interpolation (with optional skin chroma protection)
     if (params.lut_size >= 2u && params.lut_strength > 1e-4) {
         let mapped = sample_lut_3d(srgb);
-        srgb = mix(srgb, mapped, params.lut_strength);
+        let prot = clamp(sw * params.lut_skin_protect, 0.0, 1.0);
+        if (prot > 1e-4) {
+            let base_l = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let map_l = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let t_luma = params.lut_strength * (1.0 - 0.35 * prot);
+            let t_chroma = params.lut_strength * (1.0 - 0.85 * prot);
+            let target_l = mix(base_l, map_l, t_luma);
+            let base_c = srgb - vec3<f32>(base_l);
+            let map_c = mapped - vec3<f32>(map_l);
+            srgb = clamp(vec3<f32>(target_l) + mix(base_c, map_c, t_chroma), vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            srgb = mix(srgb, mapped, params.lut_strength);
+        }
     }
 
     dst_pixels[idx] = vec4<f32>(

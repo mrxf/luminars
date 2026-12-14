@@ -4,7 +4,7 @@
 //! so repeated `apply_recipe` preview iterations hit the in-memory `AssetCache`.
 
 use luminars_core::Recipe;
-use luminars_service::{ApplyRequest, BatchExportRequest, LuminarsEngine};
+use luminars_service::{ApplyRequest, BatchExportRequest, LuminarsEngine, MatchColorRequest};
 use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,6 +140,11 @@ fn tool_definitions() -> Value {
             "inputSchema": serde_json::to_value(schema_for!(ApplyRequest)).unwrap()
         },
         {
+            "name": "match_color",
+            "description": "Transfer the color palette, tone curve, and visual mood from a reference photograph onto a source photograph ('大师追色'). Uses ONNX Neural AdaLUT / Style-Transfer distillation when available (or OkLab 3D Sliced Wasserstein Optimal Transport with Dual-Domain Portrait Matching), bakes an Adobe .cube 3D LUT with portrait skin-hue protection, returns an editable Recipe JSON + reference style summary, and optionally renders a preview or Before|After comparison.",
+            "inputSchema": serde_json::to_value(schema_for!(MatchColorRequest)).unwrap()
+        },
+        {
             "name": "batch_export",
             "description": "Apply a validated Recipe in parallel across a list of full-resolution photos from the same shoot. Semantic skin masks and facial anchors are computed per image automatically.",
             "inputSchema": serde_json::to_value(schema_for!(BatchExportRequest)).unwrap()
@@ -156,7 +161,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_models",
-            "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local BiSeNet/FaceMesh model availability & SHA256 status.",
+            "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local BiSeNet/FaceMesh/AdaLUT model availability & SHA256 status.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])
@@ -182,6 +187,14 @@ fn handle_tool_call(engine: &LuminarsEngine, id: Value, params: Value) -> JsonRp
             .and_then(|a| {
                 engine
                     .apply_recipe(&a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }),
+        "match_color" => serde_json::from_value::<MatchColorRequest>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .match_color(&a)
                     .map_err(|e| e.to_string())
                     .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
             }),

@@ -10,8 +10,8 @@ use luminars_render::{
     RenderBackend, RenderInput, RenderOptions, compose_before_after, create_best_backend,
 };
 use luminars_vision::{
-    ModelRegistry, ModelRegistryReport, VisionProvider, build_inspection_report,
-    create_best_vision_provider,
+    ColorMatchConfig, ColorStyleSummary, ModelRegistry, ModelRegistryReport, VisionProvider,
+    build_inspection_report, create_best_vision_provider, match_color_style,
 };
 use rayon::prelude::*;
 use schemars::JsonSchema;
@@ -102,6 +102,54 @@ pub struct BatchExportResponse {
     pub render_backend: String,
     pub total_elapsed_ms: u64,
     pub results: Vec<BatchItemResult>,
+}
+
+/// Request payload for `match_color` ("大师追色").
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MatchColorRequest {
+    /// Path to the source image to be color-matched.
+    pub source_path: PathBuf,
+    /// Path to the reference style photo whose color palette & mood will be transferred.
+    pub reference_path: PathBuf,
+    /// Color matching algorithm configuration (mode, strength, skin protection, luma preservation, LUT size).
+    #[serde(default)]
+    pub config: ColorMatchConfig,
+    /// Optional path to export the baked Adobe `.cube` 3D LUT file.
+    #[serde(default)]
+    pub out_lut_path: Option<PathBuf>,
+    /// Optional path to export the editable Luminars Recipe JSON file.
+    #[serde(default)]
+    pub out_recipe_path: Option<PathBuf>,
+    /// Optional path to immediately render the matched result image.
+    #[serde(default)]
+    pub output_image_path: Option<PathBuf>,
+    /// Render against the cached proxy image (~1200px) when `output_image_path` is set (default: true).
+    #[serde(default = "default_true")]
+    pub preview_mode: bool,
+    /// Optional custom max edge for preview mode (defaults to 1200px).
+    #[serde(default = "default_preview_edge")]
+    pub preview_max_edge: u32,
+    /// When true and `output_image_path` is set, outputs a side-by-side `Before | After` strip.
+    #[serde(default)]
+    pub side_by_side_compare: bool,
+}
+
+/// Structured result returned after `match_color`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MatchColorResponse {
+    pub backend_used: String,
+    pub dual_domain_portrait: bool,
+    pub lut_size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_lut_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_recipe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<ApplyResponse>,
+    pub recipe: Recipe,
+    pub reference_style: ColorStyleSummary,
+    pub diagnostics: Vec<String>,
+    pub elapsed_ms: u64,
 }
 
 /// Core stateful service object shared across CLI invocations, MCP server sessions, and daemons.
@@ -357,6 +405,145 @@ impl LuminarsEngine {
             render_backend: self.backend.name().to_string(),
             total_elapsed_ms: started.elapsed().as_millis() as u64,
             results,
+        })
+    }
+
+    /// Tool 4: Commercial Color Matching ("大师追色") — transfer color style & mood from a
+    /// reference photograph onto a source photograph via OkLab Sliced Optimal Transport
+    /// (with Dual-Domain Portrait Matching) or Neural ONNX AdaLUT / Style-Transfer distillation.
+    pub fn match_color(&self, req: &MatchColorRequest) -> Result<MatchColorResponse> {
+        let started = Instant::now();
+        req.config.validate()?;
+
+        let (src_asset, src_hit) =
+            self.get_or_analyze_asset(&req.source_path, req.preview_max_edge)?;
+        let (ref_asset, _ref_hit) =
+            self.get_or_analyze_asset(&req.reference_path, DEFAULT_PREVIEW_LONG_EDGE)?;
+
+        let matched = match_color_style(
+            &src_asset.preview_image,
+            &ref_asset.preview_image,
+            Some(&src_asset.analysis),
+            Some(&ref_asset.analysis),
+            &req.config,
+            &self.registry,
+            req.out_lut_path.as_deref(),
+        )?;
+
+        let out_lut_path_str = if let Some(lut_path) = &req.out_lut_path {
+            matched.lut.write_cube_file(lut_path)?;
+            let canonical =
+                std::fs::canonicalize(lut_path).unwrap_or_else(|_| lut_path.to_path_buf());
+            self.luts
+                .write()
+                .expect("lut cache poisoned")
+                .insert(canonical, Arc::new(matched.lut.clone()));
+            Some(lut_path.display().to_string())
+        } else {
+            None
+        };
+
+        let out_recipe_path_str = if let Some(recipe_path) = &req.out_recipe_path {
+            if let Some(parent) = recipe_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|source| {
+                    luminars_core::LuminarsError::Io {
+                        path: Some(parent.to_path_buf()),
+                        source,
+                    }
+                })?;
+            }
+            let json_text = serde_json::to_string_pretty(&matched.recipe)?;
+            std::fs::write(recipe_path, json_text).map_err(|source| {
+                luminars_core::LuminarsError::Io {
+                    path: Some(recipe_path.clone()),
+                    source,
+                }
+            })?;
+            Some(recipe_path.display().to_string())
+        } else {
+            None
+        };
+
+        let rendered = if let Some(out_img_path) = &req.output_image_path {
+            let render_start = Instant::now();
+            let source_img = if req.preview_mode {
+                if src_asset.preview_image.long_edge() > req.preview_max_edge {
+                    Arc::new(
+                        src_asset
+                            .preview_image
+                            .downscale_to_max_edge(req.preview_max_edge)?,
+                    )
+                } else {
+                    src_asset.preview_image.clone()
+                }
+            } else {
+                Arc::new(self.decoder.decode_path(&req.source_path)?)
+            };
+
+            let rendered_img = self.backend.render(&RenderInput {
+                image: &source_img,
+                recipe: &matched.recipe,
+                analysis: Some(&src_asset.analysis),
+                lut: Some(&matched.lut),
+                options: RenderOptions::default(),
+            })?;
+
+            let portrait_quality = assess_portrait(
+                &source_img,
+                &rendered_img,
+                &src_asset.analysis,
+                &matched.recipe,
+            );
+            let final_img = if req.side_by_side_compare {
+                let aligned;
+                let before = if matched.recipe.geometry.is_noop() {
+                    source_img.as_ref()
+                } else {
+                    aligned =
+                        luminars_render::cpu::apply_geometry(&source_img, &matched.recipe.geometry)?;
+                    &aligned
+                };
+                compose_before_after(before, &rendered_img)?
+            } else {
+                rendered_img
+            };
+
+            let fmt = OutputFormat::from_path(
+                out_img_path,
+                matched.recipe.output.jpeg_quality,
+                matched.recipe.output.bit_depth_16 && !req.preview_mode,
+            );
+            self.encoder.encode_path(&final_img, out_img_path, fmt)?;
+
+            Some(ApplyResponse {
+                output_path: out_img_path.display().to_string(),
+                width: final_img.width,
+                height: final_img.height,
+                preview_mode: req.preview_mode,
+                side_by_side_compare: req.side_by_side_compare,
+                render_backend: self.backend.name().to_string(),
+                vision_backend: src_asset.analysis.backend_name.clone(),
+                cache_hit: src_hit,
+                portrait_quality,
+                elapsed_ms: render_start.elapsed().as_millis() as u64,
+            })
+        } else {
+            None
+        };
+
+        Ok(MatchColorResponse {
+            backend_used: matched.backend_used,
+            dual_domain_portrait: matched.dual_domain_portrait,
+            lut_size: matched.lut.size,
+            out_lut_path: out_lut_path_str,
+            out_recipe_path: out_recipe_path_str,
+            rendered,
+            recipe: matched.recipe,
+            reference_style: matched.reference_style,
+            diagnostics: matched.diagnostics,
+            elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
 }

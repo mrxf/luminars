@@ -6,5 +6,6 @@ pub use quality::PortraitQuality;
 pub use cache::{AssetCache, CachedAsset, FileFingerprint};
 pub use engine::{
     ApplyRequest, ApplyResponse, BatchExportRequest, BatchExportResponse, BatchItemResult,
-    LuminarsEngine,
+    LuminarsEngine, MatchColorRequest, MatchColorResponse,
 };
+pub use luminars_vision::{ColorMatchConfig, ColorMatchMode, ColorStyleSummary};

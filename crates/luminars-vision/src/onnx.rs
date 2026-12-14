@@ -64,6 +64,7 @@ pub enum ModelTask {
     FaceParsing,
     FaceLandmarks,
     BlemishInpainting,
+    ColorMatchLut,
 }
 
 /// Per-model local availability and integrity report.
@@ -120,7 +121,7 @@ impl ModelRegistry {
         }
     }
 
-    /// Recommended MVP model catalog (~45MB total).
+    /// Recommended MVP model catalog (~50MB total).
     pub fn recommended_catalog() -> Vec<ModelSpec> {
         vec![
             ModelSpec {
@@ -151,6 +152,16 @@ impl ModelRegistry {
                 sha256: None,
                 contract_note:
                     "Optional future inpainting model: Input RGB + binary mask [1,1,512,512]"
+                        .into(),
+            },
+            ModelSpec {
+                id: "adalut-color-match".into(),
+                task: ModelTask::ColorMatchLut,
+                filename: "adalut_color_match_256.onnx".into(),
+                input_size: (256, 256),
+                sha256: None,
+                contract_note:
+                    "Neural Color Match / AdaLUT / Style-Transfer: Input 2x[1,3,256,256] or [1,6,256,256]; Output 3D LUT [1,3,N,N,N], basis weights [1,K], or stylized RGB [1,3,H,W]"
                         .into(),
             },
         ]
@@ -319,7 +330,7 @@ pub mod runtime {
 
     static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
-    fn shared_ort_env() -> Result<&'static Environment> {
+    pub(crate) fn shared_ort_env() -> Result<&'static Environment> {
         if let Some(env) = ORT_ENV.get() {
             return Ok(env);
         }
@@ -730,7 +741,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("luminars_reg_{}", std::process::id()));
         let reg = ModelRegistry::with_dir(&tmp, ExecutionProvider::Cpu);
         let report = reg.inspect_status("heuristic-lab-ycbcr-v1");
-        assert_eq!(report.models.len(), 3);
+        assert_eq!(report.models.len(), 4);
         assert!(report.models.iter().all(|m| !m.exists));
     }
 }

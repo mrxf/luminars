@@ -463,15 +463,34 @@ pub fn apply_color_pipeline(
                 sb = adj[2];
             }
 
-            // 11. Optional 3D LUT (.cube) trilinear interpolation in sRGB space
+            // 11. Optional 3D LUT (.cube) trilinear interpolation in sRGB space (with optional skin protection)
             if let Some(lut3d) = lut
                 && color.lut_strength > 1e-4
             {
                 let mapped = lut3d.sample([sr, sg, sb]);
-                let t = color.lut_strength;
-                sr = sr + (mapped[0] - sr) * t;
-                sg = sg + (mapped[1] - sg) * t;
-                sb = sb + (mapped[2] - sb) * t;
+                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+                let prot = (sw * color.lut_skin_protect).clamp(0.0, 1.0);
+                if prot > 1e-4 {
+                    let base_l = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                    let map_l = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
+                    let t_luma = color.lut_strength * (1.0 - 0.35 * prot);
+                    let t_chroma = color.lut_strength * (1.0 - 0.85 * prot);
+                    let target_l = base_l + (map_l - base_l) * t_luma;
+                    let bc0 = sr - base_l;
+                    let bc1 = sg - base_l;
+                    let bc2 = sb - base_l;
+                    let mc0 = mapped[0] - map_l;
+                    let mc1 = mapped[1] - map_l;
+                    let mc2 = mapped[2] - map_l;
+                    sr = (target_l + bc0 + (mc0 - bc0) * t_chroma).clamp(0.0, 1.0);
+                    sg = (target_l + bc1 + (mc1 - bc1) * t_chroma).clamp(0.0, 1.0);
+                    sb = (target_l + bc2 + (mc2 - bc2) * t_chroma).clamp(0.0, 1.0);
+                } else {
+                    let t = color.lut_strength;
+                    sr = sr + (mapped[0] - sr) * t;
+                    sg = sg + (mapped[1] - sg) * t;
+                    sb = sb + (mapped[2] - sb) * t;
+                }
             }
 
             [

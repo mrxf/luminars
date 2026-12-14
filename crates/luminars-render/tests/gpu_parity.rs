@@ -169,8 +169,9 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     recipe.color.color_grading.highlights.hue = 42.0;
     recipe.color.color_grading.highlights.saturation = 0.15;
     recipe.color.color_grading.balance = 0.10;
-    // 3D LUT
+    // 3D LUT with portrait skin hue protection
     recipe.color.lut_strength = 0.65;
+    recipe.color.lut_skin_protect = 0.65;
 
     // Presence & Detail Panel
     recipe.detail.denoise.luminance = 0.25;

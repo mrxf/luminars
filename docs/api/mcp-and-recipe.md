@@ -24,7 +24,7 @@
 | `color.tone_curve.{highlights,lights,darks,shadows}` | `[-1.0, +1.0]` | `0.0` | 参数化 4 区域色调曲线 |
 | `color.tone_curve.{rgb,red,green,blue}` | `[[x, y], ...]` (`<=32` 点) | `[]` | 单调三次样条点曲线（主通道与 R/G/B 分通道） |
 | `color.color_grading.{shadows,midtones,highlights}` + `balance` | `hue [0,360]`, `sat [0,1]`, `lum/bal [-1,1]` | `0.0` | 三向色轮分离色调（阴影/中间调/高光） |
-| `color.lut_path` / `lut_strength` | 路径 / `[0.0, 1.0]` | `null` / `1.0` | Adobe `.cube` 3D LUT 文件与混合强度 |
+| `color.lut_path` / `lut_strength` / `lut_skin_protect` | 路径 / `[0.0, 1.0]` / `[0.0, 1.0]` | `null` / `1.0` / `0.0` | Adobe `.cube` 3D LUT、混合强度与语义皮肤色相保护权重 |
 | `detail.clarity` / `texture` | `[-1.0, +1.0]` | `0.0` | 清晰度（中频局部反差）与纹理（高频微反差） |
 | `detail.sharpening.{amount,radius_ratio,masking}` | `[0,1.5]` / `[0.001,0.015]` / `[0,1]` | `0 / 0.0025 / 0.25` | 边缘蒙版亮度 USM 锐化 |
 | `detail.denoise.{luminance,color}` | `[0.0, 1.0]` | `0.0` | 边缘保持明度降噪与对手色彩色降噪 |
@@ -45,7 +45,7 @@
 # 导出 Recipe JSON Schema
 luminars schema
 
-# 查看 ONNX Runtime 特性、硬件 EP 配置及本地 BiSeNet/FaceMesh 模型与 SHA-256 状态
+# 查看 ONNX Runtime 特性、硬件 EP 配置及本地 BiSeNet/FaceMesh/AdaLUT 模型与 SHA-256 状态
 luminars models
 
 # 图像定量体检（输出 JSON，含全局/肤色 CIE Lab、溢出比例、瑕疵候选与诊断建议）
@@ -56,6 +56,12 @@ luminars apply photo.jpg -r examples/portrait_clean.json -o preview.jpg --previe
 
 # 应用 Recipe（全尺寸无损渲染导出）
 luminars apply photo.jpg -r examples/portrait_clean.json -o final.tif
+
+# 大师追色：从参考图提取 33³ Adobe .cube 3D LUT + 可编辑 Recipe，并即时渲染对比预览
+luminars match-color photo.jpg --reference ref_style.jpg \
+  --strength 0.85 --skin-protect 0.60 --preserve-luma 0.25 \
+  --out-lut matched.cube --out-recipe matched.json \
+  --output matched_compare.jpg --preview --compare
 
 # 同场景并行批量导出
 luminars batch -r examples/portrait_clean.json -o ./exported --suffix _retouched img1.jpg img2.jpg
@@ -77,17 +83,19 @@ luminars mcp
 | --- | --- | --- |
 | `inspect_image` | 返回定量 CIE Lab / 溢出 / 肤色体检并预热缓存 | AI 首次接手图片时 |
 | `apply_recipe` | 渲染预览（可选对比图）或全尺寸成片 | AI 多轮调参预览与单张导出 |
+| `match_color` | 从参考图执行商业级追色（ONNX AdaLUT / 风格代理蒸馏或 OkLab 双域最优传输），输出 `.cube` LUT、可编辑 Recipe、参考图风格指纹及可选预览渲染 | 用户提供参考样片希望一键复刻同风格色调时 |
 | `batch_export` | 并行将定稿 Recipe 复刻至整组照片 | 第 1 张精修确认后批量导出 |
 | `get_recipe_schema` | 返回 Recipe 完整 JSON Schema | 首次构建结构化输出约束时 |
 | `validate_recipe` | 干跑校验候选 Recipe 参数合法性 | 渲染前快速自检 |
-| `list_models` | 查询 ONNX Runtime 特性、EP、活跃视觉后端与本地模型 SHA-256 状态 | 诊断当前是否启用 BiSeNet/FaceMesh 精度模式 |
+| `list_models` | 查询 ONNX Runtime 特性、EP、活跃视觉后端与本地模型 SHA-256 状态 | 诊断当前是否启用 BiSeNet/FaceMesh/AdaLUT 精度模式 |
 
 ### AI Agent 典型闭环工作流
 
 1. 调用 `inspect_image(image_path)` 获取肤色 `L* / a* / b*`、溢出比例与诊断提示；
-2. 结合原图缩略图生成首版 `Recipe`，调用 `apply_recipe(..., preview_mode=true, side_by_side_compare=true)`（命中 `AssetCache`）；
-3. 观察前后对比图微调 `exposure` / `temp_offset` / `skin_evenness` / `texture_preserve`，重复第 2 步直至满意；
-4. 调用 `apply_recipe(..., preview_mode=false)` 导出单张全尺寸成片，或调用 `batch_export` 批量导出同组照片。
+2. 若用户提供了参考样片，先调用 `match_color(source_path, reference_path, out_lut_path, ...)` 一键烘焙 `.cube` 3D LUT 并得到带 `lut_skin_protect` 的初始 `Recipe` 与参考图风格指纹；
+3. 结合原图缩略图微调 `Recipe`，调用 `apply_recipe(..., preview_mode=true, side_by_side_compare=true)`（命中 `AssetCache` 与 `luts` 缓存）；
+4. 观察前后对比图与 `portrait_quality` 指标，重复第 3 步直至满意；
+5. 调用 `apply_recipe(..., preview_mode=false)` 导出单张全尺寸成片，或调用 `batch_export` 批量导出同组照片。
 
 ### 人像修复与检查
 

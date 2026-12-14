@@ -6,6 +6,13 @@ Detailed design context and verification logs for each milestone live in [`docs/
 ## [Unreleased]
 
 ### Added
+- **Iteration 006** ([docs/iterations/006-color-matching.md](docs/iterations/006-color-matching.md)):
+  - Merged `fix/portrait-retouch-clarity` (portrait clarity / dark-feature preservation + `portrait_quality` metrics + aligned crop comparison) into `main`.
+  - Added dual-engine commercial Color Matching ("大师追色"):
+    - **Pure-Rust OkLab Sliced Wasserstein Optimal Transport (Pitié IDT)** with **Dual-Domain Portrait Matching** (separate skin-to-skin and environment-to-environment transfers when both images contain portraits), `preserve_luma`, 3D Laplacian LUT smoothing, and Adobe `.cube` export/resampling.
+    - **Neural ONNX Color Match (`--features onnx`)** (`ModelTask::ColorMatchLut`, `adalut_color_match_256.onnx`) supporting Direct 3D LUT predictors, AdaLUT basis-weight predictors, and stylized RGB proxy outputs distilled into regularized 3D LUTs via trilinear residual splatting + 3D Laplacian diffusion.
+  - Added `color.lut_skin_protect` across `Recipe v1`, `CpuBackend`, and `color_grade.wgsl` with Vulkan GPU vs CPU parity (`Δ < 1e-3`).
+  - Exposed `LuminarsEngine::match_color`, `luminars match-color` CLI subcommand, and `match_color` MCP JSON-RPC 2.0 tool.
 - **Iteration 005** ([docs/iterations/005-lightroom-standard-panels.md](docs/iterations/005-lightroom-standard-panels.md)):
   - Added full Lightroom Basic, Color, Detail, Geometry, and Effects controls to `Recipe v1` (100% backward-compatible defaults): `brightness`, `whites`, `blacks`, `dehaze`, 8-band `hsl` mixer, parametric + monotone cubic point `tone_curve` (RGB & R/G/B), 3-way `color_grading` wheels, `detail.{clarity, texture, sharpening, denoise}`, `geometry.{crop, straighten_deg, rotate_90, flip_*}`, and post-crop `effects.{vignette, grain}`.
   - Implemented all new panels across both `CpuBackend` and 8 WGSL Compute Shaders (`detail_enhance.wgsl`, `geometry.wgsl`, `effects.wgsl`, plus upgraded `color_grade.wgsl` & `guided_filter.wgsl`).

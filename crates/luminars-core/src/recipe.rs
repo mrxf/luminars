@@ -95,6 +95,7 @@ impl Recipe {
         check("color.skin_tone.saturation", c.skin_tone.saturation, -1.0, 1.0)?;
         check("color.skin_tone.luminance", c.skin_tone.luminance, -1.0, 1.0)?;
         check("color.lut_strength", c.lut_strength, 0.0, 1.0)?;
+        check("color.lut_skin_protect", c.lut_skin_protect, 0.0, 1.0)?;
 
         for (band_name, band) in c.hsl.named_bands() {
             check(&format!("color.hsl.{band_name}.hue"), band.hue, -30.0, 30.0)?;
@@ -298,6 +299,9 @@ pub struct ColorPipeline {
     pub lut_path: Option<PathBuf>,
     /// Blending opacity of the 3D LUT (`[0.0, 1.0]`).
     pub lut_strength: f32,
+    /// Skin chroma protection when applying a 3D LUT / color match (`[0.0, 1.0]`; higher preserves
+    /// natural skin hue while still transferring tonal contrast and full background color grading).
+    pub lut_skin_protect: f32,
 }
 
 impl Default for ColorPipeline {
@@ -321,6 +325,7 @@ impl Default for ColorPipeline {
             color_grading: ColorGrading::default(),
             lut_path: None,
             lut_strength: 1.0,
+            lut_skin_protect: 0.0,
         }
     }
 }
