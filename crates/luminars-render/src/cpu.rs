@@ -1247,10 +1247,13 @@ fn apply_frequency_separation_params(
 
         // Compute full-resolution green-channel DoG + Lab a* redness spike strictly inside protected skin
         let mut green = Vec::with_capacity(n);
+        let mut lab_l = Vec::with_capacity(n);
         let mut lab_a = Vec::with_capacity(n);
         for px in &src.pixels {
             green.push(linear_to_srgb(px[1]));
-            lab_a.push(linear_rgb_to_lab([px[0], px[1], px[2]])[1]);
+            let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+            lab_l.push(lab[0]);
+            lab_a.push(lab[1]);
         }
         let r_small = (radius / 6).clamp(1, 2);
         let r_med = (radius / 2).clamp(4, 10);
@@ -1270,25 +1273,39 @@ fn apply_frequency_separation_params(
                 combined_blemish[idx] = 0.0;
                 continue;
             }
+            // Deep-cavity guard: dark neutral cavities (nostrils, eye creases, lash lines) have low L*
+            // and low redness; inflamed dark-red acne (high a*) is still permitted while neutral
+            // shadows/nostrils stay 100% protected.
+            let not_cavity = smoothstep(26.0, 40.0, lab_l[idx])
+                .max(smoothstep(15.0, 24.0, lab_a[idx]) * smoothstep(16.0, 28.0, lab_l[idx]));
+            if not_cavity <= 1e-3 {
+                combined_blemish[idx] = 0.0;
+                continue;
+            }
+            // Also require positive warm redness (a* > 6) for dark-spot triggers so greyish
+            // nostril/crease shadows are never flagged.
+            let warm_acne_gate = smoothstep(5.0, 11.0, lab_a[idx]);
+
             // Multi-scale dark-spot deficit (hemoglobin absorbs green)
             let g_def = (g_med[idx] - g_small[idx])
                 .max(g_large[idx] - g_small[idx])
                 .max(0.0);
-            let dark_score = smoothstep(0.022, 0.075, g_def);
+            let dark_score = smoothstep(0.025, 0.080, g_def) * warm_acne_gate;
 
             // Multi-scale local Lab a* redness spike (catches red acne & post-acne marks cleanly!)
             let a_spike = (a_small[idx] - a_med[idx])
                 .max(a_small[idx] - a_large[idx])
                 .max(0.0);
-            let red_score = smoothstep(1.8, 5.8, a_spike);
+            let red_score = smoothstep(2.0, 6.0, a_spike);
 
-            // Combine: inflamed red spots trigger strongly even if not very dark; dark spots also trigger
-            let full_res_score = (red_score.max(dark_score * 0.85)
+            // Combine: inflamed red spots trigger strongly; dark spots only trigger if warm & not a cavity
+            let full_res_score = (red_score.max(dark_score * 0.80)
                 + 0.35 * (red_score * dark_score))
                 .clamp(0.0, 1.0)
-                * sw;
+                * sw
+                * not_cavity;
 
-            combined_blemish[idx] = combined_blemish[idx].max(full_res_score) * sw;
+            combined_blemish[idx] = combined_blemish[idx].max(full_res_score) * sw * not_cavity;
         }
 
         // Threshold and softly dilate blemish cores by 1-2px so reddish acne halos are also removed

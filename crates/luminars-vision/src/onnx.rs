@@ -871,12 +871,21 @@ pub mod runtime {
                 };
                 let eye_l = find("left_eye_center", [cx - fw * 0.20, y0 + fh * 0.38]);
                 let eye_r = find("right_eye_center", [cx + fw * 0.20, y0 + fh * 0.38]);
+                let nose_tip = find("nose_tip", [cx, y0 + fh * 0.56]);
+                let nose_l = find("nose_left_wing", [cx - fw * 0.11, y0 + fh * 0.57]);
+                let nose_r = find("nose_right_wing", [cx + fw * 0.11, y0 + fh * 0.57]);
+                let nostril_l = [0.5 * (nose_l[0] + nose_tip[0]), nose_tip[1] + fh * 0.035];
+                let nostril_r = [0.5 * (nose_r[0] + nose_tip[0]), nose_tip[1] + fh * 0.035];
                 let mouth = [cx, y0 + fh * 0.74];
                 zero_mask_ellipse(&mut skin_mask, eye_l, fw * 0.14, fh * 0.08);
                 zero_mask_ellipse(&mut skin_mask, eye_r, fw * 0.14, fh * 0.08);
+                zero_mask_ellipse(&mut skin_mask, nostril_l, fw * 0.065, fh * 0.045);
+                zero_mask_ellipse(&mut skin_mask, nostril_r, fw * 0.065, fh * 0.045);
                 zero_mask_ellipse(&mut skin_mask, mouth, fw * 0.20, fh * 0.08);
                 zero_mask_ellipse(&mut blemish_mask, eye_l, fw * 0.16, fh * 0.10);
                 zero_mask_ellipse(&mut blemish_mask, eye_r, fw * 0.16, fh * 0.10);
+                zero_mask_ellipse(&mut blemish_mask, nostril_l, fw * 0.08, fh * 0.055);
+                zero_mask_ellipse(&mut blemish_mask, nostril_r, fw * 0.08, fh * 0.055);
                 zero_mask_ellipse(&mut blemish_mask, mouth, fw * 0.22, fh * 0.10);
             }
 
