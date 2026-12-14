@@ -409,17 +409,29 @@ impl RenderBackend for CpuBackend {
             }
         }
 
-        // Stage 2c-light: Neutral-gray Dodge & Burn LightField (global + per-subject overrides)
-        if let Some(analysis) = input.analysis
-            && !analysis.faces.is_empty()
-        {
-            let has_global_light = !input.recipe.retouch.light_sculpt.is_noop();
-            let has_subj_light = input.recipe.portrait.subjects.iter().any(|s| {
-                s.enabled
-                    && s.effective_retouch()
-                        .is_some_and(|r| !r.light_sculpt.is_noop())
-            });
-            if has_global_light || has_subj_light {
+        // Stage 2c-light: Neutral-gray Dodge & Burn LightField (face sculpt + collarbone enhance)
+        if let Some(analysis) = input.analysis {
+            let has_global_light = !input.recipe.retouch.light_sculpt.is_noop() && !analysis.faces.is_empty();
+            let has_subj_light = !analysis.faces.is_empty()
+                && input.recipe.portrait.subjects.iter().any(|s| {
+                    s.enabled
+                        && s.effective_retouch()
+                            .is_some_and(|r| !r.light_sculpt.is_noop())
+                });
+            let has_collarbone = input.recipe.body_reshape.collarbone_enhance > 1e-4
+                && !analysis.bodies.is_empty();
+            let has_abdomen = input.recipe.body_reshape.abdomen_flatten > 1e-4
+                && !analysis.bodies.is_empty();
+            let has_double_chin = !analysis.faces.is_empty()
+                && (input.recipe.liquify.double_chin_reduce > 1e-4
+                    || input.recipe.portrait.subjects.iter().any(|s| {
+                        s.enabled
+                            && s.effective_liquify()
+                                .is_some_and(|l| l.double_chin_reduce > 1e-4)
+                    }));
+
+            if has_global_light || has_subj_light || has_collarbone || has_abdomen || has_double_chin
+            {
                 let pa = PortraitAnalysis::from_vision_analysis("render", analysis);
                 let mut lf = LightField::new(frame.width, frame.height);
                 let global_eye_m = analysis
@@ -428,54 +440,114 @@ impl RenderBackend for CpuBackend {
                     .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
                     .transpose()?;
 
-                for face in &analysis.faces {
-                    let sid = face.stable_subject_id();
-                    if let Some(subj) = input.recipe.portrait.subject(&sid)
-                        && let Some(sr) = subj.effective_retouch()
-                        && !sr.light_sculpt.is_noop()
-                    {
-                        let prot = if input.recipe.portrait.protect_features {
-                            subj.feature_protect
-                        } else {
-                            0.0
-                        };
-                        let s_skin = pa
-                            .masks
-                            .effective_skin_mask(Some(&sid), prot)
-                            .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
-                            .transpose()?;
-                        let s_eye = pa
-                            .masks
-                            .for_subject(&sid, MaskKind::Eyes)
-                            .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
-                            .transpose()?;
-                        lf.accumulate_face_sculpt(
-                            &frame,
-                            face,
-                            &sr.light_sculpt,
-                            s_skin.as_ref(),
-                            s_eye.as_ref().or(global_eye_m.as_ref()),
-                        );
-                    } else if has_global_light {
-                        let s_skin = pa
-                            .masks
-                            .effective_skin_mask(
-                                Some(&sid),
-                                if input.recipe.portrait.protect_features {
-                                    1.0
-                                } else {
-                                    0.0
-                                },
-                            )
-                            .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
-                            .transpose()?;
-                        lf.accumulate_face_sculpt(
-                            &frame,
-                            face,
-                            &input.recipe.retouch.light_sculpt,
-                            s_skin.as_ref(),
-                            global_eye_m.as_ref(),
-                        );
+                if has_global_light || has_subj_light {
+                    for face in &analysis.faces {
+                        let sid = face.stable_subject_id();
+                        if let Some(subj) = input.recipe.portrait.subject(&sid)
+                            && let Some(sr) = subj.effective_retouch()
+                            && !sr.light_sculpt.is_noop()
+                        {
+                            let prot = if input.recipe.portrait.protect_features {
+                                subj.feature_protect
+                            } else {
+                                0.0
+                            };
+                            let s_skin = pa
+                                .masks
+                                .effective_skin_mask(Some(&sid), prot)
+                                .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                                .transpose()?;
+                            let s_eye = pa
+                                .masks
+                                .for_subject(&sid, MaskKind::Eyes)
+                                .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                                .transpose()?;
+                            lf.accumulate_face_sculpt(
+                                &frame,
+                                face,
+                                &sr.light_sculpt,
+                                s_skin.as_ref(),
+                                s_eye.as_ref().or(global_eye_m.as_ref()),
+                            );
+                        } else if has_global_light {
+                            let s_skin = pa
+                                .masks
+                                .effective_skin_mask(
+                                    Some(&sid),
+                                    if input.recipe.portrait.protect_features {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    },
+                                )
+                                .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                                .transpose()?;
+                            lf.accumulate_face_sculpt(
+                                &frame,
+                                face,
+                                &input.recipe.retouch.light_sculpt,
+                                s_skin.as_ref(),
+                                global_eye_m.as_ref(),
+                            );
+                        }
+                    }
+                }
+
+                if has_collarbone || has_abdomen {
+                    let body_skin = if has_collarbone {
+                        protected_global_skin
+                            .as_ref()
+                            .map(|m| guided_filter_upsample(m, &frame, 0.015, 2e-3))
+                            .transpose()?
+                    } else {
+                        None
+                    };
+                    for body in &analysis.bodies {
+                        if input
+                            .recipe
+                            .body_reshape
+                            .target_body_index
+                            .is_none_or(|idx| idx == body.index)
+                        {
+                            if has_collarbone {
+                                lf.accumulate_collarbone_sculpt(
+                                    body,
+                                    input.recipe.body_reshape.collarbone_enhance,
+                                    body_skin.as_ref(),
+                                );
+                            }
+                            if has_abdomen {
+                                lf.accumulate_abdomen_flatten(
+                                    &frame,
+                                    body,
+                                    input.recipe.body_reshape.abdomen_flatten,
+                                );
+                            }
+                        }
+                    }
+                }
+                if has_double_chin {
+                    let global_skin_m = protected_global_skin
+                        .as_ref()
+                        .map(|m| guided_filter_upsample(m, &frame, 0.015, 2e-3))
+                        .transpose()?;
+                    for face in &analysis.faces {
+                        let sid = face.stable_subject_id();
+                        let dc = input
+                            .recipe
+                            .portrait
+                            .subject(&sid)
+                            .and_then(|s| s.effective_liquify())
+                            .map(|l| l.double_chin_reduce)
+                            .unwrap_or(input.recipe.liquify.double_chin_reduce);
+                        if dc > 1e-4 {
+                            lf.accumulate_double_chin_sculpt(
+                                &frame,
+                                face,
+                                dc,
+                                global_skin_m.as_ref(),
+                            );
+                        }
                     }
                 }
                 frame = lf.apply_to_image(&frame)?;
@@ -570,10 +642,8 @@ impl RenderBackend for CpuBackend {
             }
         }
 
-        // Stage 3: Unified WarpField inverse-warp geometric liquify (global + per-subject overrides)
-        if let Some(analysis) = input.analysis
-            && !analysis.faces.is_empty()
-        {
+        // Stage 3: Unified WarpField inverse-warp (facial liquify + body/posture reshape in one pass)
+        if let Some(analysis) = input.analysis {
             let mut per_face_liquify: Vec<(&FaceSummary, LiquifyPipeline)> = Vec::new();
             for face in &analysis.faces {
                 let sid = face.stable_subject_id();
@@ -596,10 +666,26 @@ impl RenderBackend for CpuBackend {
                     per_face_liquify.push((face, input.recipe.liquify.clone()));
                 }
             }
-            if !per_face_liquify.is_empty() {
+
+            let body_warp_active =
+                !input.recipe.body_reshape.is_warp_noop() && !analysis.bodies.is_empty();
+
+            if !per_face_liquify.is_empty() || body_warp_active {
                 let mut wf = WarpField::new(frame.width, frame.height);
                 for (face, liq) in &per_face_liquify {
                     wf.accumulate_face_liquify(face, liq);
+                }
+                if body_warp_active {
+                    for body in &analysis.bodies {
+                        if input
+                            .recipe
+                            .body_reshape
+                            .target_body_index
+                            .is_none_or(|idx| idx == body.index)
+                        {
+                            wf.accumulate_body_reshape(body, &input.recipe.body_reshape);
+                        }
+                    }
                 }
                 frame = wf.apply_to_image(&frame)?;
             }
@@ -1926,6 +2012,7 @@ mod tests {
             blemish_mask: None,
             blemish_count: 0,
             faces: Vec::new(),
+            bodies: Vec::new(),
         };
 
         let mut recipe = Recipe::default();
@@ -2003,6 +2090,7 @@ mod tests {
             blemish_mask: None,
             blemish_count: 0,
             faces: vec![face],
+            bodies: Vec::new(),
         };
 
         let mut recipe = Recipe::default();
@@ -2083,6 +2171,7 @@ mod tests {
             blemish_mask: None,
             blemish_count: 0,
             faces: vec![face0, face1],
+            bodies: Vec::new(),
         };
 
         let mut recipe = Recipe::default();
@@ -2164,6 +2253,7 @@ mod tests {
             blemish_mask: Some(blemish),
             blemish_count: 1,
             faces: Vec::new(),
+            bodies: Vec::new(),
         };
 
         let mut recipe = Recipe::default();
@@ -2218,6 +2308,7 @@ mod tests {
             blemish_mask: None,
             blemish_count: 0,
             faces: Vec::new(),
+            bodies: Vec::new(),
         };
 
         let mut recipe = Recipe::default();
@@ -2308,6 +2399,7 @@ mod tests {
             blemish_mask: None,
             blemish_count: 0,
             faces: Vec::new(),
+            bodies: Vec::new(),
         };
 
         let mut recipe = Recipe::default();

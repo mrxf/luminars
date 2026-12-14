@@ -29,6 +29,9 @@ pub struct Recipe {
     pub retouch: RetouchPipeline,
     /// Semantic facial geometry warping (applied via smooth inverse displacement field).
     pub liquify: LiquifyPipeline,
+    /// Semantic body & posture reshaping (waist, thighs, calves, leg length, chest, arms, head/neck/shoulders, collarbone).
+    #[serde(default)]
+    pub body_reshape: BodyReshapePipeline,
     /// 2D procedural & content-driven portrait makeup (lipstick, blush, eyeshadow).
     #[serde(default)]
     pub makeup: MakeupPipeline,
@@ -55,6 +58,7 @@ impl Default for Recipe {
             detail: DetailPipeline::default(),
             retouch: RetouchPipeline::default(),
             liquify: LiquifyPipeline::default(),
+            body_reshape: BodyReshapePipeline::default(),
             makeup: MakeupPipeline::default(),
             portrait: PortraitPipeline::default(),
             layers: Vec::new(),
@@ -189,6 +193,9 @@ impl Recipe {
 
         // ---- Liquify Pipeline ----
         validate_liquify("liquify", &self.liquify, &check)?;
+
+        // ---- Body Reshape Pipeline ----
+        validate_body_reshape("body_reshape", &self.body_reshape, &check)?;
 
         // ---- Makeup Pipeline ----
         validate_makeup("makeup", &self.makeup, &check)?;
@@ -784,6 +791,8 @@ pub struct LiquifyPipeline {
     pub nose_slim: f32,
     /// Subtle mouth-corner smile lift (`[-0.5, +1.0]`).
     pub smile_lift: f32,
+    /// Double-chin reduction via upward jawline tuck + sub-mental shadow lift (`[0.0, +1.0]`).
+    pub double_chin_reduce: f32,
     /// Background protection damping outside face envelope (`[0.0, 1.0]`, default `0.7`).
     pub background_protect: f32,
 }
@@ -797,6 +806,7 @@ impl Default for LiquifyPipeline {
             eye_enlarge: 0.0,
             nose_slim: 0.0,
             smile_lift: 0.0,
+            double_chin_reduce: 0.0,
             background_protect: 0.7,
         }
     }
@@ -809,6 +819,7 @@ impl LiquifyPipeline {
             && self.eye_enlarge.abs() < 1e-4
             && self.nose_slim.abs() < 1e-4
             && self.smile_lift.abs() < 1e-4
+            && self.double_chin_reduce < 1e-4
     }
 
     /// Return a scaled copy of this liquify configuration clamped to valid parameter ranges.
@@ -820,8 +831,87 @@ impl LiquifyPipeline {
             eye_enlarge: (self.eye_enlarge * scale).clamp(-0.5, 1.0),
             nose_slim: (self.nose_slim * scale).clamp(-0.5, 1.0),
             smile_lift: (self.smile_lift * scale).clamp(-0.5, 1.0),
+            double_chin_reduce: (self.double_chin_reduce * scale).clamp(0.0, 1.0),
             background_protect: self.background_protect,
         }
+    }
+}
+
+/// Semantic body & posture reshaping controls aligned with PixCake's body/posture suite:
+/// head/neck/shoulders (`PoseRefine`), arms, waist, chest (`RepairBreast`), hips, thighs,
+/// calves, leg lengthening, and collarbone light sculpting (`CollarBoneEnhance`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct BodyReshapePipeline {
+    /// Target body index (`None` applies to all detected bodies).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_body_index: Option<usize>,
+    /// Subtle head size reduction (`[-0.3, +1.0]`).
+    pub head_shrink: f32,
+    /// Swan-neck elongation (`[-0.3, +1.0]`).
+    pub neck_lengthen: f32,
+    /// Trapezius / shoulder-line slimming (`[-0.5, +1.0]`).
+    pub shoulder_slim: f32,
+    /// Upper/lower arm slimming along shoulder->elbow->wrist axes (`[-0.5, +1.0]`).
+    pub arm_slim: f32,
+    /// Waist slimming between ribcage and hips (`[-0.5, +1.0]`).
+    pub waist_slim: f32,
+    /// Lower-abdomen / belly flattening via WarpField tuck + LightField bulge-shadow flattening (`[0.0, +1.0]`).
+    pub abdomen_flatten: f32,
+    /// Chest / bust enhancement (`[-0.5, +1.0]`).
+    pub chest_enhance: f32,
+    /// Hip / glute contour enhancement (`[-0.5, +1.0]`).
+    pub hip_enhance: f32,
+    /// Thigh slimming along hip->knee axes (`[-0.5, +1.0]`).
+    pub thigh_slim: f32,
+    /// Calf slimming along knee->ankle axes (`[-0.5, +1.0]`).
+    pub calf_slim: f32,
+    /// Vertical leg lengthening between hips and ankles (`[0.0, +1.0]`).
+    pub leg_lengthen: f32,
+    /// Collarbone highlight/shadow 3D sculpting via `LightField` (`[0.0, +1.0]`).
+    pub collarbone_enhance: f32,
+    /// Background straight-line protection damping outside body envelope (`[0.0, 1.0]`, default `0.85`).
+    pub background_protect: f32,
+}
+
+impl Default for BodyReshapePipeline {
+    fn default() -> Self {
+        Self {
+            target_body_index: None,
+            head_shrink: 0.0,
+            neck_lengthen: 0.0,
+            shoulder_slim: 0.0,
+            arm_slim: 0.0,
+            waist_slim: 0.0,
+            abdomen_flatten: 0.0,
+            chest_enhance: 0.0,
+            hip_enhance: 0.0,
+            thigh_slim: 0.0,
+            calf_slim: 0.0,
+            leg_lengthen: 0.0,
+            collarbone_enhance: 0.0,
+            background_protect: 0.85,
+        }
+    }
+}
+
+impl BodyReshapePipeline {
+    pub fn is_warp_noop(&self) -> bool {
+        self.head_shrink.abs() < 1e-4
+            && self.neck_lengthen.abs() < 1e-4
+            && self.shoulder_slim.abs() < 1e-4
+            && self.arm_slim.abs() < 1e-4
+            && self.waist_slim.abs() < 1e-4
+            && self.abdomen_flatten < 1e-4
+            && self.chest_enhance.abs() < 1e-4
+            && self.hip_enhance.abs() < 1e-4
+            && self.thigh_slim.abs() < 1e-4
+            && self.calf_slim.abs() < 1e-4
+            && self.leg_lengthen.abs() < 1e-4
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.is_warp_noop() && self.collarbone_enhance.abs() < 1e-4
     }
 }
 
@@ -1185,8 +1275,49 @@ where
     check(&format!("{prefix}.nose_slim"), l.nose_slim, -0.5, 1.0)?;
     check(&format!("{prefix}.smile_lift"), l.smile_lift, -0.5, 1.0)?;
     check(
+        &format!("{prefix}.double_chin_reduce"),
+        l.double_chin_reduce,
+        0.0,
+        1.0,
+    )?;
+    check(
         &format!("{prefix}.background_protect"),
         l.background_protect,
+        0.0,
+        1.0,
+    )?;
+    Ok(())
+}
+
+fn validate_body_reshape<F>(prefix: &str, b: &BodyReshapePipeline, check: &F) -> Result<()>
+where
+    F: Fn(&str, f32, f32, f32) -> Result<()>,
+{
+    check(&format!("{prefix}.head_shrink"), b.head_shrink, -0.3, 1.0)?;
+    check(&format!("{prefix}.neck_lengthen"), b.neck_lengthen, -0.3, 1.0)?;
+    check(&format!("{prefix}.shoulder_slim"), b.shoulder_slim, -0.5, 1.0)?;
+    check(&format!("{prefix}.arm_slim"), b.arm_slim, -0.5, 1.0)?;
+    check(&format!("{prefix}.waist_slim"), b.waist_slim, -0.5, 1.0)?;
+    check(
+        &format!("{prefix}.abdomen_flatten"),
+        b.abdomen_flatten,
+        0.0,
+        1.0,
+    )?;
+    check(&format!("{prefix}.chest_enhance"), b.chest_enhance, -0.5, 1.0)?;
+    check(&format!("{prefix}.hip_enhance"), b.hip_enhance, -0.5, 1.0)?;
+    check(&format!("{prefix}.thigh_slim"), b.thigh_slim, -0.5, 1.0)?;
+    check(&format!("{prefix}.calf_slim"), b.calf_slim, -0.5, 1.0)?;
+    check(&format!("{prefix}.leg_lengthen"), b.leg_lengthen, 0.0, 1.0)?;
+    check(
+        &format!("{prefix}.collarbone_enhance"),
+        b.collarbone_enhance,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.background_protect"),
+        b.background_protect,
         0.0,
         1.0,
     )?;

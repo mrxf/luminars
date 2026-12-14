@@ -75,6 +75,7 @@ impl VisionProvider for HeuristicVisionProvider {
             blemish_mask: Some(blemish_mask),
             blemish_count,
             faces: Vec::new(),
+            bodies: Vec::new(),
         })
     }
 }
@@ -291,6 +292,7 @@ pub fn build_inspection_report(
         skin_lab,
         blemish_candidate_count: analysis.blemish_count,
         faces: analysis.faces.clone(),
+        bodies: analysis.bodies.clone(),
         vision_backend: analysis.backend_name.clone(),
         diagnostics,
     }

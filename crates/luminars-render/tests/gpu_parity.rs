@@ -91,6 +91,7 @@ fn make_synthetic_scene(w: u32, h: u32) -> (LinearImage, VisionAnalysis, Lut3D) 
         blemish_mask: Some(blemish),
         blemish_count: 1,
         faces: vec![face],
+        bodies: Vec::new(),
     };
 
     // Subtle warm filmic 2x2x2 3D LUT

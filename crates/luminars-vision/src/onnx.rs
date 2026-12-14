@@ -64,6 +64,7 @@ pub enum ModelTask {
     FaceDetection,
     FaceParsing,
     FaceLandmarks,
+    BodyPose,
     BlemishInpainting,
 }
 
@@ -162,6 +163,16 @@ impl ModelRegistry {
                 sha256: None,
                 contract_note:
                     "Input: [1,3,128,128] letterboxed RGB in [-1,1]; Output: regressors [1,896,16] + logits [1,896,1]"
+                        .into(),
+            },
+            ModelSpec {
+                id: "yolov8n-pose-640".into(),
+                task: ModelTask::BodyPose,
+                filename: "yolov8n_pose_640.onnx".into(),
+                input_size: (640, 640),
+                sha256: None,
+                contract_note:
+                    "Input: [1,3,640,640] letterboxed RGB in [0,1]; Output: [1,56,8400] COCO-17 multi-person skeletons"
                         .into(),
             },
         ]
@@ -320,8 +331,9 @@ pub mod runtime {
     use crate::facemesh::{
         FaceMeshNorm, FaceRoiCrop, postprocess_facemesh, preprocess_facemesh,
     };
+    use crate::pose::{postprocess_yolov8_pose, preprocess_yolov8_pose};
     use crate::traits::VisionAnalysis;
-    use luminars_core::{FaceSummary, LinearImage, MaskBuffer, NormalizedRect};
+    use luminars_core::{BodyPose, FaceSummary, LinearImage, MaskBuffer, NormalizedRect};
     use ort::environment::Environment;
     use ort::ep::{self, ExecutionProviderDispatch};
     use ort::session::Session;
@@ -362,11 +374,12 @@ pub mod runtime {
         detector: Option<LoadedModel>,
         bisenet: Option<LoadedModel>,
         facemesh: Option<LoadedModel>,
+        pose: Option<LoadedModel>,
         fallback: HeuristicVisionProvider,
     }
 
     impl OnnxVisionProvider {
-        /// Load any available BlazeFace / BiSeNet / FaceMesh models from `registry`.
+        /// Load any available BlazeFace / BiSeNet / FaceMesh / YOLOv8-Pose models from `registry`.
         /// Returns `Ok(None)` if no model file exists on disk.
         pub fn try_from_registry(registry: &ModelRegistry) -> Result<Option<Self>> {
             let detector = match registry.find_task(ModelTask::FaceDetection) {
@@ -396,7 +409,16 @@ pub mod runtime {
                 _ => None,
             };
 
-            if detector.is_none() && bisenet.is_none() && facemesh.is_none() {
+            let pose = match registry.find_task(ModelTask::BodyPose) {
+                Some(spec) if registry.is_available(spec) => {
+                    let path = registry.resolve_path(spec);
+                    verify_model_sha256(&path, spec.sha256.as_deref())?;
+                    Some(load_session(&path, spec.input_size, TensorLayout::Nchw, registry.provider)?)
+                }
+                _ => None,
+            };
+
+            if detector.is_none() && bisenet.is_none() && facemesh.is_none() && pose.is_none() {
                 return Ok(None);
             }
 
@@ -404,6 +426,7 @@ pub mod runtime {
                 detector,
                 bisenet,
                 facemesh,
+                pose,
                 fallback: HeuristicVisionProvider,
             }))
         }
@@ -432,8 +455,47 @@ pub mod runtime {
                 detector: None,
                 bisenet,
                 facemesh,
+                pose: None,
                 fallback: HeuristicVisionProvider,
             })
+        }
+
+        fn run_pose(model: &LoadedModel, proxy: &LinearImage) -> Result<Vec<BodyPose>> {
+            let (buf, lb) = preprocess_yolov8_pose(proxy, model.input.width, model.input.layout);
+            let shape = match model.input.layout {
+                TensorLayout::Nchw => [
+                    1usize,
+                    3,
+                    model.input.height as usize,
+                    model.input.width as usize,
+                ],
+                TensorLayout::Nhwc => [
+                    1usize,
+                    model.input.height as usize,
+                    model.input.width as usize,
+                    3,
+                ],
+            };
+            let input_val = TensorRef::from_array_view((shape, buf.as_slice()))
+                .map_err(|e| LuminarsError::Vision(format!("Pose tensor creation failed: {e}")))?;
+            let mut session = model
+                .session
+                .lock()
+                .map_err(|_| LuminarsError::Vision("Pose session mutex poisoned".into()))?;
+            let outputs = session
+                .run(ort::inputs![input_val])
+                .map_err(|e| LuminarsError::Vision(format!("Pose inference failed: {e}")))?;
+
+            for (_name, value) in outputs.iter() {
+                if let Ok((out_shape, slice)) = value.try_extract_tensor::<f32>()
+                    && out_shape.len() == 3
+                {
+                    let d1 = out_shape[1] as usize;
+                    let d2 = out_shape[2] as usize;
+                    return Ok(postprocess_yolov8_pose(slice, d1, d2, lb, 0.35, 0.45));
+                }
+            }
+            Ok(Vec::new())
         }
 
         fn run_blazeface(
@@ -733,6 +795,12 @@ pub mod runtime {
             // Stage 3: Isolated blemish detection strictly inside the semantic skin mask
             let (blemish_mask, blemish_count) = detect_blemish_candidates(proxy, &skin_mask);
 
+            // Stage 4: Multi-person COCO-17 body pose detection (for body reshape & collarbone sculpting)
+            let bodies = match &self.pose {
+                Some(pose_model) => Self::run_pose(pose_model, proxy)?,
+                None => Vec::new(),
+            };
+
             Ok(VisionAnalysis {
                 backend_name: self.name().to_string(),
                 skin_mask,
@@ -743,6 +811,7 @@ pub mod runtime {
                 blemish_mask: Some(blemish_mask),
                 blemish_count,
                 faces,
+                bodies,
             })
         }
     }
@@ -944,7 +1013,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("luminars_reg_{}", std::process::id()));
         let reg = ModelRegistry::with_dir(&tmp, ExecutionProvider::Cpu);
         let report = reg.inspect_status("heuristic-lab-ycbcr-v1");
-        assert_eq!(report.models.len(), 4);
+        assert_eq!(report.models.len(), 5);
         assert!(report.models.iter().all(|m| !m.exists));
     }
 }

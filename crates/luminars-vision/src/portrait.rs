@@ -425,6 +425,12 @@ impl PortraitAnalysis {
         } else {
             missing_capabilities.push("face_detection".to_string());
         }
+        if !vision.bodies.is_empty() {
+            global_capabilities.push("body_reshape".to_string());
+            global_capabilities.push("collarbone_enhance".to_string());
+        } else {
+            missing_capabilities.push("body_pose".to_string());
+        }
 
         let mut hasher = Sha256::new();
         hasher.update(image_fingerprint.as_bytes());
@@ -636,6 +642,7 @@ mod tests {
             blemish_mask: None,
             blemish_count: 0,
             faces,
+            bodies: Vec::new(),
         }
     }
 

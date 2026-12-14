@@ -1,6 +1,6 @@
 //! Pluggable Computer Vision provider traits for proxy-resolution inference.
 
-use luminars_core::{FaceSummary, LinearImage, MaskBuffer, Result};
+use luminars_core::{BodyPose, FaceSummary, LinearImage, MaskBuffer, Result};
 
 /// Semantic masks and geometric anchors inferred at proxy resolution (typically 512..1024px).
 ///
@@ -25,6 +25,8 @@ pub struct VisionAnalysis {
     pub blemish_count: usize,
     /// Detected faces with normalized bounding boxes and optional facial anchors.
     pub faces: Vec<FaceSummary>,
+    /// Detected full/half-body skeletons (COCO-17 keypoints) for semantic body reshaping.
+    pub bodies: Vec<BodyPose>,
 }
 
 /// Trait implemented by both the built-in heuristic analyzer and ONNX Runtime (`ort`) providers

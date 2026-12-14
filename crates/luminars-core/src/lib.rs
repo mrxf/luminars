@@ -11,17 +11,17 @@ pub use assets::{ContentAssetEntry, ContentAssetKind, ContentCatalog};
 pub use error::{LuminarsError, Result};
 pub use image_buf::{LinearImage, MaskBuffer};
 pub use inspection::{
-    FaceQuality, FaceSummary, ImageInspection, LabStats, NamedAnchor, NormalizedPoint,
-    NormalizedRect,
+    BodyKeypoint, BodyPose, FaceQuality, FaceSummary, ImageInspection, LabStats, NamedAnchor,
+    NormalizedPoint, NormalizedRect, coco_kp,
 };
 pub use io::{ImageDecoder, ImageEncoder, Lut3D, OutputFormat, StandardImageIo};
 pub use raw::{RAW_EXTENSIONS, decode_raw_linear, is_raw_enabled, is_raw_path};
 pub use recipe::{
-    BlemishRemovalConfig, BlushConfig, ColorGrading, ColorPipeline, ColorWheel, DenoiseConfig,
-    DetailPipeline, EffectsPipeline, EyeRetouchConfig, EyeshadowConfig, FrequencySeparationConfig,
-    GeometryPipeline, GrainConfig, HslBand, HslMixer, LayerBlendMode, LayerKind, LayerSpec,
-    LightSculptConfig, LipFinish, LipRetouchConfig, LipstickConfig, LiquifyPipeline,
-    MakeupPipeline, OutputOptions, PortraitPipeline, RECIPE_SCHEMA_VERSION, Recipe,
-    RetouchPipeline, SharpenConfig, SkinToneAdjust, SkinUnifyConfig, SubjectPortraitRecipe,
+    BlemishRemovalConfig, BlushConfig, BodyReshapePipeline, ColorGrading, ColorPipeline, ColorWheel,
+    DenoiseConfig, DetailPipeline, EffectsPipeline, EyeRetouchConfig, EyeshadowConfig,
+    FrequencySeparationConfig, GeometryPipeline, GrainConfig, HslBand, HslMixer, LayerBlendMode,
+    LayerKind, LayerSpec, LightSculptConfig, LipFinish, LipRetouchConfig, LipstickConfig,
+    LiquifyPipeline, MakeupPipeline, OutputOptions, PortraitPipeline, RECIPE_SCHEMA_VERSION,
+    Recipe, RetouchPipeline, SharpenConfig, SkinToneAdjust, SkinUnifyConfig, SubjectPortraitRecipe,
     ToneCurve, VignetteConfig,
 };

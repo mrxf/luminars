@@ -5,6 +5,7 @@ pub mod facemesh;
 pub mod mask_ops;
 pub mod onnx;
 pub mod portrait;
+pub mod pose;
 pub mod traits;
 
 pub use analyzer::{HeuristicVisionProvider, build_inspection_report};
@@ -30,5 +31,9 @@ pub use onnx::{
 pub use portrait::{
     MaskKind, MaskOp, MaskRecord, MaskRegistry, PORTRAIT_ANALYSIS_SCHEMA_VERSION, PortraitAnalysis,
     SubjectAnalysis, build_subject_soft_region_mask, intersect_masks, subtract_mask, union_masks,
+};
+pub use pose::{
+    POSE_CHANNELS, POSE_INPUT_SIZE, POSE_NUM_KEYPOINTS, PoseLetterbox, postprocess_yolov8_pose,
+    preprocess_yolov8_pose,
 };
 pub use traits::{VisionAnalysis, VisionProvider};

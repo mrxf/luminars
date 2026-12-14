@@ -53,6 +53,60 @@ pub struct FaceQuality {
     pub pose_extremity: f32,
 }
 
+/// Canonical COCO-17 body keypoint indices.
+pub mod coco_kp {
+    pub const NOSE: usize = 0;
+    pub const LEFT_EYE: usize = 1;
+    pub const RIGHT_EYE: usize = 2;
+    pub const LEFT_EAR: usize = 3;
+    pub const RIGHT_EAR: usize = 4;
+    pub const LEFT_SHOULDER: usize = 5;
+    pub const RIGHT_SHOULDER: usize = 6;
+    pub const LEFT_ELBOW: usize = 7;
+    pub const RIGHT_ELBOW: usize = 8;
+    pub const LEFT_WRIST: usize = 9;
+    pub const RIGHT_WRIST: usize = 10;
+    pub const LEFT_HIP: usize = 11;
+    pub const RIGHT_HIP: usize = 12;
+    pub const LEFT_KNEE: usize = 13;
+    pub const RIGHT_KNEE: usize = 14;
+    pub const LEFT_ANKLE: usize = 15;
+    pub const RIGHT_ANKLE: usize = 16;
+}
+
+/// Single normalized 2D body keypoint with detection confidence.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct BodyKeypoint {
+    pub x: f32,
+    pub y: f32,
+    pub confidence: f32,
+}
+
+/// Detected full/half-body skeleton (COCO-17 keypoints) for semantic body reshaping & posture.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct BodyPose {
+    pub index: usize,
+    pub confidence: f32,
+    pub bbox: NormalizedRect,
+    /// 17 COCO keypoints in normalized `[0.0, 1.0]` image coordinates.
+    pub keypoints: Vec<BodyKeypoint>,
+}
+
+impl BodyPose {
+    pub fn stable_body_id(&self) -> String {
+        format!("body_{}", self.index)
+    }
+
+    pub fn kp(&self, idx: usize, min_conf: f32) -> Option<[f32; 2]> {
+        let k = self.keypoints.get(idx)?;
+        if k.confidence >= min_conf {
+            Some([k.x, k.y])
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NamedAnchor {
     pub name: String,
@@ -90,6 +144,9 @@ pub struct ImageInspection {
     pub blemish_candidate_count: usize,
     /// Detected faces (populated by ONNX FaceMesh / InsightFace provider, or heuristic fallback).
     pub faces: Vec<FaceSummary>,
+    /// Detected human body skeletons (populated by ONNX YOLOv8-Pose when available).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<BodyPose>,
     /// Which vision backend produced the segmentation/face analysis.
     pub vision_backend: String,
     /// Concise, actionable natural-language diagnostics derived from the numbers above.

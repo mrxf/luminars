@@ -6,7 +6,7 @@
 //! pores stay crisp and zero grey cast appears at boundaries.
 
 use luminars_core::color::linear_luma;
-use luminars_core::{FaceSummary, LightSculptConfig, LinearImage, MaskBuffer, Result};
+use luminars_core::{BodyPose, FaceSummary, LightSculptConfig, LinearImage, MaskBuffer, Result, coco_kp};
 use luminars_vision::box_filter;
 use rayon::prelude::*;
 
@@ -176,6 +176,213 @@ impl LightField {
                 if ev.abs() > 1e-4 {
                     self.diff_ev[idx] = (self.diff_ev[idx] + ev).clamp(-0.75, 0.75);
                     self.alpha[idx] = self.alpha[idx].max(sw);
+                }
+            }
+        }
+    }
+
+    /// Accumulate 3D collarbone highlight/shadow sculpting (`CollarBoneEnhance`) anchored
+    /// between `LEFT_SHOULDER` and `RIGHT_SHOULDER`, strictly gated by `skin_mask`.
+    pub fn accumulate_collarbone_sculpt(
+        &mut self,
+        body: &BodyPose,
+        strength: f32,
+        skin_mask: Option<&MaskBuffer>,
+    ) {
+        if strength <= 1e-4 {
+            return;
+        }
+        let (Some(ls), Some(rs)) = (
+            body.kp(coco_kp::LEFT_SHOULDER, 0.25),
+            body.kp(coco_kp::RIGHT_SHOULDER, 0.25),
+        ) else {
+            return;
+        };
+        let shoulder_w = ((ls[0] - rs[0]).powi(2) + (ls[1] - rs[1]).powi(2)).sqrt();
+        if shoulder_w < 0.04 {
+            return;
+        }
+        let mid = [(ls[0] + rs[0]) * 0.5, (ls[1] + rs[1]) * 0.5];
+        let cl_l = [mid[0] + (ls[0] - mid[0]) * 0.45, mid[1] + shoulder_w * 0.05];
+        let cl_r = [mid[0] + (rs[0] - mid[0]) * 0.45, mid[1] + shoulder_w * 0.05];
+        let rx = shoulder_w * 0.22;
+        let ry = shoulder_w * 0.028;
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / hf;
+            for x in 0..w {
+                let idx = y * w + x;
+                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(1.0);
+                if sw <= 1e-4 {
+                    continue;
+                }
+                let u = (x as f32 + 0.5) / wf;
+                let ridge = gauss2d(u, v, cl_l, rx, ry).max(gauss2d(u, v, cl_r, rx, ry));
+                let shadow = gauss2d(u, v, [cl_l[0], cl_l[1] - ry * 1.4], rx, ry * 1.1)
+                    .max(gauss2d(u, v, [cl_r[0], cl_r[1] - ry * 1.4], rx, ry * 1.1))
+                    .max(gauss2d(u, v, [cl_l[0], cl_l[1] + ry * 1.5], rx, ry * 1.1))
+                    .max(gauss2d(u, v, [cl_r[0], cl_r[1] + ry * 1.5], rx, ry * 1.1));
+                let ev = strength * (0.22 * ridge - 0.14 * shadow);
+                if ev.abs() > 1e-4 {
+                    self.diff_ev[idx] = (self.diff_ev[idx] + ev).clamp(-0.75, 0.75);
+                    self.alpha[idx] = self.alpha[idx].max(sw);
+                }
+            }
+        }
+    }
+
+    /// Accumulate lower-abdomen bulge flattening (`abdomen_flatten`) via neutral-gray
+    /// Dodge & Burn: softly burns upper-belly spherical highlight and dodges lower-belly
+    /// crease/waistband shadow so frontal protruding belly visually flattens while keeping
+    /// clothing weave and skin texture intact.
+    pub fn accumulate_abdomen_flatten(
+        &mut self,
+        src: &LinearImage,
+        body: &BodyPose,
+        strength: f32,
+    ) {
+        if strength <= 1e-4 {
+            return;
+        }
+        let (Some(ls), Some(rs), Some(lh), Some(rh)) = (
+            body.kp(coco_kp::LEFT_SHOULDER, 0.25),
+            body.kp(coco_kp::RIGHT_SHOULDER, 0.25),
+            body.kp(coco_kp::LEFT_HIP, 0.25),
+            body.kp(coco_kp::RIGHT_HIP, 0.25),
+        ) else {
+            return;
+        };
+
+        let ms = [(ls[0] + rs[0]) * 0.5, (ls[1] + rs[1]) * 0.5];
+        let mh = [(lh[0] + rh[0]) * 0.5, (lh[1] + rh[1]) * 0.5];
+        let torso_h = (mh[1] - ms[1]).abs().max(0.08);
+        let hip_w = ((lh[0] - rh[0]).powi(2) + (lh[1] - rh[1]).powi(2))
+            .sqrt()
+            .max(0.05);
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+
+        // Local surround luminance to identify bulge highlight (pixel > surround) & lower shadow (surround > pixel)
+        let luma: Vec<f32> = src
+            .pixels
+            .iter()
+            .map(|p| linear_luma([p[0], p[1], p[2]]))
+            .collect();
+        let rad = ((src.short_edge() as f32 * 0.038).round() as usize).clamp(4, 36);
+        let surround = box_filter(&luma, w, h, rad);
+
+        // Lower-abdomen center (spans navel to lower belly/shorts waistband)
+        let cx = mh[0];
+        let upper_bulge = [cx, mh[1] - torso_h * 0.14];
+        let lower_shadow = [cx, mh[1] + torso_h * 0.08];
+        let rx = hip_w * 0.62;
+        let ry_hi = torso_h * 0.16;
+        let ry_lo = torso_h * 0.16;
+
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / hf;
+            if v < upper_bulge[1] - ry_hi * 2.5 || v > lower_shadow[1] + ry_lo * 2.5 {
+                continue;
+            }
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / wf;
+                if (u - cx).abs() > rx * 2.4 {
+                    continue;
+                }
+                let idx = y * w + x;
+                let s = surround[idx].max(0.04);
+                let y_cur = luma[idx];
+
+                let hi_w = gauss2d(u, v, upper_bulge, rx, ry_hi);
+                let lo_w = gauss2d(u, v, lower_shadow, rx * 1.05, ry_lo);
+                let env = hi_w.max(lo_w);
+                if env <= 1e-3 {
+                    continue;
+                }
+
+                // 1. Calm upper-belly forward highlight bulge
+                let excess = ((y_cur - s) / s).clamp(0.0, 0.8);
+                let burn = hi_w * (0.10 + 0.24 * smoothstep(0.01, 0.20, excess));
+
+                // 2. Lift lower-belly / waistband under-shadow trough
+                let deficit = ((s - y_cur) / s).clamp(0.0, 1.0);
+                let dodge = lo_w * (0.12 + 0.42 * smoothstep(0.02, 0.25, deficit));
+
+                let ev = strength * (dodge - burn);
+                if ev.abs() > 1e-4 {
+                    self.diff_ev[idx] = (self.diff_ev[idx] + ev).clamp(-0.75, 0.75);
+                    self.alpha[idx] = self.alpha[idx].max(env);
+                }
+            }
+        }
+    }
+
+    /// Accumulate sub-mental double-chin shadow lift (`double_chin_reduce`) below `chin`.
+    pub fn accumulate_double_chin_sculpt(
+        &mut self,
+        src: &LinearImage,
+        face: &FaceSummary,
+        strength: f32,
+        skin_mask: Option<&MaskBuffer>,
+    ) {
+        if strength <= 1e-4 {
+            return;
+        }
+        let cx = face.bbox.x + face.bbox.width * 0.5;
+        let fw = face.bbox.width.max(1e-4);
+        let fh = face.bbox.height.max(1e-4);
+        let chin = find_anchor(face, "chin", [cx, face.bbox.y + fh * 0.96]);
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let wf = self.width as f32;
+        let hf = self.height as f32;
+
+        let luma: Vec<f32> = src
+            .pixels
+            .iter()
+            .map(|p| linear_luma([p[0], p[1], p[2]]))
+            .collect();
+        let rad = ((src.short_edge() as f32 * 0.025).round() as usize).clamp(3, 28);
+        let surround = box_filter(&luma, w, h, rad);
+
+        let sub_chin = [chin[0], chin[1] + fh * 0.055];
+        let rx = fw * 0.26;
+        let ry = fh * 0.085;
+
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / hf;
+            if (v - sub_chin[1]).abs() > ry * 2.5 {
+                continue;
+            }
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / wf;
+                if (u - sub_chin[0]).abs() > rx * 2.5 {
+                    continue;
+                }
+                let idx = y * w + x;
+                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(1.0);
+                if sw <= 1e-4 {
+                    continue;
+                }
+                let g = gauss2d(u, v, sub_chin, rx, ry);
+                if g <= 1e-3 {
+                    continue;
+                }
+                let s = surround[idx].max(0.04);
+                let deficit = ((s - luma[idx]) / s).clamp(0.0, 1.0);
+                let ev = strength * 0.36 * g * (0.30 + 0.70 * smoothstep(0.03, 0.28, deficit));
+                if ev > 1e-4 {
+                    self.diff_ev[idx] = (self.diff_ev[idx] + ev).clamp(-0.75, 0.75);
+                    self.alpha[idx] = self.alpha[idx].max(sw * g);
                 }
             }
         }
