@@ -195,6 +195,9 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     // Semantic Portrait Retouching
     recipe.retouch.frequency_separation.skin_evenness = 0.55;
     recipe.retouch.frequency_separation.texture_preserve = 0.82;
+    recipe.retouch.skin_finish.mid_tone_smooth = 0.50;
+    recipe.retouch.skin_finish.creamy_glow = 0.40;
+    recipe.retouch.skin_finish.dewy_luster = 0.35;
     recipe.retouch.auto_blemish_removal.enabled = true;
     recipe.retouch.auto_blemish_removal.threshold = 0.4;
     recipe.retouch.auto_blemish_removal.strength = 0.8;

@@ -357,6 +357,7 @@ pub(crate) fn process_patch(
         && input.recipe.detail.is_noop()
         && !cfg.auto_blemish_removal.enabled
         && cfg.frequency_separation.skin_evenness == 0.
+        && cfg.skin_finish.is_noop()
         && cfg.eye_brighten == 0.
         && cfg.teeth_whiten == 0.
     {

@@ -16,8 +16,8 @@ pub use recipe::{
     BlemishRemovalConfig, CameraCalibration, ColorGrading, ColorPipeline, ColorWheel, DenoiseConfig,
     DetailPipeline, EffectsPipeline, FrequencySeparationConfig, GeometryPipeline, GrainConfig,
     GrayHairRemoval, HairRecolor, HslBand, HslMixer, LiquifyPipeline, OutputOptions,
-    RECIPE_SCHEMA_VERSION, Recipe, RetouchPipeline, SharpenConfig, SkinToneAdjust, ToneCurve,
-    VignetteConfig,
+    RECIPE_SCHEMA_VERSION, Recipe, RetouchPipeline, SharpenConfig, SkinFinishConfig,
+    SkinToneAdjust, ToneCurve, VignetteConfig,
 };
 pub use xmp::{
     ParsedXmp, XmpMetadata, extract_lut_from_xmp_file, find_companion_profile_by_uuid,

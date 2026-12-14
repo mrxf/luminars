@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "note": "Creamy dewy portrait skin preset: hydrated mid-tone smoothing, velvety subsurface glow, soft specular sheen, slight rosy-ivory skin tone",
+  "color": {
+    "exposure": 0.35,
+    "temp_offset": -120.0,
+    "tint": 0.05,
+    "contrast": 0.04,
+    "highlights": -0.18,
+    "shadows": 0.22,
+    "vibrance": 0.10,
+    "saturation": -0.02,
+    "skin_tone": {
+      "hue_shift": -4.0,
+      "saturation": -0.08,
+      "luminance": 0.16
+    },
+    "lut_strength": 1.0
+  },
+  "retouch": {
+    "auto_blemish_removal": {
+      "enabled": true,
+      "threshold": 0.45,
+      "strength": 0.78
+    },
+    "frequency_separation": {
+      "skin_evenness": 0.55,
+      "texture_preserve": 0.78,
+      "radius_ratio": 0.014
+    },
+    "skin_finish": {
+      "mid_tone_smooth": 0.48,
+      "creamy_glow": 0.38,
+      "dewy_luster": 0.32
+    },
+    "eye_brighten": 0.28,
+    "teeth_whiten": 0.18
+  },
+  "output": {
+    "jpeg_quality": 95,
+    "bit_depth_16": false
+  }
+}

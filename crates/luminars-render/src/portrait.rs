@@ -8,24 +8,48 @@ fn ramp(lo: f32, hi: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Dual skin masks derived in a single guided-filter pass:
+/// - `skin`: excludes dark features and bright specular highlights (healing, skin color, smoothing).
+/// - `lit`: excludes dark features while preserving lit skin planes (dewy luster / anti-shine).
+pub(crate) struct ProtectedSkinMasks {
+    pub skin: MaskBuffer,
+    pub lit: MaskBuffer,
+}
+
 /// Refine without growing the mask into excluded features. Relative luminance
 /// protects dark structures on a variety of complexions and under uneven light.
-pub(crate) fn protected_skin(
+pub(crate) fn protected_skin_masks(
     src: &LinearImage,
     coarse: &MaskBuffer,
     radius: usize,
-) -> Result<MaskBuffer> {
+) -> Result<ProtectedSkinMasks> {
     let y = src.to_luma_mask();
     let local = box_filter(&y.data, src.width as usize, src.height as usize, radius);
-    let mut mask = guided_filter(&y, coarse, radius, 2e-3)?;
-    for (i, sw) in mask.data.iter_mut().enumerate() {
+    let refined = guided_filter(&y, coarse, radius, 2e-3)?;
+    let n = refined.data.len();
+    let mut skin_data = Vec::with_capacity(n);
+    let mut lit_data = Vec::with_capacity(n);
+    for i in 0..n {
         let value = y.data[i];
         let ratio = value / local[i].max(1e-5);
-        let guard =
-            ramp(0.012, 0.047, value) * ramp(0.15, 0.46, ratio) * (1.0 - ramp(0.65, 0.90, value));
-        *sw = sw.min(coarse.data[i]) * guard;
+        let dark_guard = ramp(0.012, 0.047, value) * ramp(0.15, 0.46, ratio);
+        let hi_guard = 1.0 - ramp(0.65, 0.90, value);
+        let base = refined.data[i].min(coarse.data[i]) * dark_guard;
+        lit_data.push(base);
+        skin_data.push(base * hi_guard);
     }
-    Ok(mask)
+    Ok(ProtectedSkinMasks {
+        skin: MaskBuffer {
+            width: refined.width,
+            height: refined.height,
+            data: skin_data,
+        },
+        lit: MaskBuffer {
+            width: refined.width,
+            height: refined.height,
+            data: lit_data,
+        },
+    })
 }
 
 /// Sparse inpainting from opposing clean skin samples. Pairing cancels the
@@ -222,6 +246,106 @@ mod tests {
                 let i = y * 128 + x;
                 for c in 0..3 {
                     assert!((tiled.pixels[i][c] - whole.pixels[i][c]).abs() < 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skin_finish_softens_midtones_and_adds_creamy_glow_while_protecting_features() {
+        let (mut img, mut a) = scene();
+        let eye = 24 * 128 + 41;
+        let lip = 72 * 128 + 60;
+        img.pixels[eye] = [0.008, 0.006, 0.005, 1.];
+        img.pixels[lip] = [0.33, 0.08, 0.10, 1.];
+        a.skin_mask.data[lip] = 0.;
+
+        // Add a soft mid-frequency dark patch inside skin (e.g. uneven shading)
+        for row in 32..42 {
+            for x in 20..30 {
+                img.pixels[row * 128 + x] = [0.34, 0.17, 0.12, 1.];
+            }
+        }
+
+        let mut r = Recipe::default();
+        r.retouch.skin_finish.mid_tone_smooth = 0.8;
+        r.retouch.skin_finish.creamy_glow = 0.6;
+        r.retouch.skin_finish.dewy_luster = 0.5;
+        let out = render(&img, &a, &r, 2048);
+
+        let luma = |p: [f32; 4]| linear_luma([p[0], p[1], p[2]]);
+        let patch_idx = 37 * 128 + 25;
+        let clean_idx = 50 * 128 + 90;
+        // Mid-tone shadow patch is lifted smoothly toward surrounding skin
+        assert!(luma(out.pixels[patch_idx]) > luma(img.pixels[patch_idx]) + 0.01);
+        // Creamy glow softly elevates skin luminosity without clipping
+        assert!(luma(out.pixels[clean_idx]) > luma(img.pixels[clean_idx]) + 0.005);
+        assert!(out.pixels[clean_idx][0] <= 1.0);
+
+        // Dark eye and excluded lip remain untouched
+        for i in [eye, lip] {
+            for c in 0..3 {
+                assert!(
+                    (out.pixels[i][c] - img.pixels[i][c]).abs() < 1e-5,
+                    "feature pixel {i} channel {c} changed: {} -> {}",
+                    img.pixels[i][c],
+                    out.pixels[i][c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dewy_luster_boosts_highlights_and_negative_suppresses_oily_shine() {
+        let (mut img, a) = scene();
+        // Place a bright specular highlight patch on skin
+        for row in 40..50 {
+            for x in 55..65 {
+                img.pixels[row * 128 + x] = [0.76, 0.66, 0.60, 1.];
+            }
+        }
+        let hi_idx = 45 * 128 + 60;
+        let luma = |p: [f32; 4]| linear_luma([p[0], p[1], p[2]]);
+
+        let mut dewy = Recipe::default();
+        dewy.retouch.skin_finish.dewy_luster = 0.85;
+        let dewy_out = render(&img, &a, &dewy, 2048);
+        assert!(luma(dewy_out.pixels[hi_idx]) > luma(img.pixels[hi_idx]) + 0.01);
+        assert!(dewy_out.pixels[hi_idx][0] <= 1.0);
+
+        let mut matte = Recipe::default();
+        matte.retouch.skin_finish.dewy_luster = -0.85;
+        let matte_out = render(&img, &a, &matte, 2048);
+        assert!(luma(matte_out.pixels[hi_idx]) < luma(img.pixels[hi_idx]) - 0.02);
+    }
+
+    #[test]
+    fn skin_finish_is_continuous_across_tiles() {
+        let (mut img, a) = scene();
+        for row in 42..54 {
+            for x in 58..70 {
+                img.pixels[row * 128 + x] = [0.72, 0.58, 0.50, 1.];
+            }
+        }
+        for luster in [0.65, -0.65] {
+            let mut r = Recipe::default();
+            r.retouch.frequency_separation.radius_ratio = 0.02;
+            r.retouch.skin_finish.mid_tone_smooth = 0.7;
+            r.retouch.skin_finish.creamy_glow = 0.55;
+            r.retouch.skin_finish.dewy_luster = luster;
+            let tiled = render(&img, &a, &r, 64);
+            let whole = render(&img, &a, &r, 2048);
+            for y in 20..76 {
+                for x in 40..88 {
+                    let i = y * 128 + x;
+                    for c in 0..3 {
+                        assert!(
+                            (tiled.pixels[i][c] - whole.pixels[i][c]).abs() < 1e-4,
+                            "tile mismatch at ({x},{y}) ch {c} luster={luster}: {} vs {}",
+                            tiled.pixels[i][c],
+                            whole.pixels[i][c]
+                        );
+                    }
                 }
             }
         }

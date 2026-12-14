@@ -21,7 +21,7 @@ use crate::curve::{
     BakedToneCurve, HSL_BAND_ANCHORS, ResolvedGeometry, hash_to_signed_f32, pcg_hash,
 };
 use crate::tiling::plan_tiles;
-use crate::portrait::{heal_spots, protected_skin};
+use crate::portrait::{ProtectedSkinMasks, heal_spots, protected_skin_masks};
 use luminars_core::color::{
     hsl_to_rgb, linear_luma, linear_to_srgb, rgb_to_hsl, srgb_to_linear, white_balance_gains,
 };
@@ -74,7 +74,9 @@ impl PatchRadii {
         if recipe.retouch.auto_blemish_removal.enabled {
             h += self.heal_radius;
         }
-        if recipe.retouch.frequency_separation.skin_evenness > 1e-4 {
+        if recipe.retouch.frequency_separation.skin_evenness > 1e-4
+            || !recipe.retouch.skin_finish.is_noop()
+        {
             h += 2 * (self.fs_radius + (2 * self.fs_radius).min(64));
         }
         for (strength, radius) in [
@@ -293,13 +295,20 @@ pub(crate) fn render_patch(
     baked_curve: &BakedToneCurve,
     radii: PatchRadii,
 ) -> Result<LinearImage> {
-    let skin = masks.skin.map(|m| protected_skin(src, m, radii.mask_gf_radius)).transpose()?;
+    let skin_masks = masks
+        .skin
+        .map(|m| protected_skin_masks(src, m, radii.mask_gf_radius))
+        .transpose()?;
+    let skin_ref = skin_masks.as_ref().map(|m| &m.skin);
     let healed = heal_spots(
-        src, skin.as_ref(), masks.blemish,
-        &recipe.retouch.auto_blemish_removal, radii.heal_radius,
+        src,
+        skin_ref,
+        masks.blemish,
+        &recipe.retouch.auto_blemish_removal,
+        radii.heal_radius,
     );
     // Stage 1: Linear color grading, 8-band HSL, tone curve, color grading, 3D LUT
-    let mut img = apply_color_pipeline(&healed, &recipe.color, skin.as_ref(), lut, baked_curve)?;
+    let mut img = apply_color_pipeline(&healed, &recipe.color, skin_ref, lut, baked_curve)?;
     drop(healed);
 
     // Stage 1b: Presence & Detail (Denoise -> Clarity -> Texture -> Edge-Masked Sharpening)
@@ -307,10 +316,13 @@ pub(crate) fn render_patch(
         img = apply_detail_pipeline(&img, &recipe.detail, radii)?;
     }
 
-    // Stage 2: Edge-preserving Frequency Separation smoothing
+    // Stage 2: Edge-preserving Frequency Separation & Creamy/Dewy Skin Finish
     let fs = &recipe.retouch.frequency_separation;
-    if fs.skin_evenness > 1e-4 && let Some(mask) = skin.as_ref() {
-        img = apply_frequency_separation(&img, recipe, mask, radii.fs_radius)?;
+    let sf = &recipe.retouch.skin_finish;
+    if (fs.skin_evenness > 1e-4 || !sf.is_noop())
+        && let Some(skin_m) = skin_masks.as_ref()
+    {
+        img = apply_frequency_separation(&img, recipe, skin_m, radii.fs_radius)?;
     }
 
     // Stage 2b: Semantic eye brightening & teeth whitening (driven by BiSeNet masks)
@@ -780,11 +792,11 @@ fn guided_filter_rgb(
     Ok((fr, fg, fb))
 }
 
-/// Stage 2: Edge-preserving Frequency Separation skin smoothing.
+/// Stage 2: Edge-preserving Frequency Separation & Creamy/Dewy Skin Finish.
 fn apply_frequency_separation(
     src: &LinearImage,
     recipe: &Recipe,
-    skin_mask: &MaskBuffer,
+    skin_masks: &ProtectedSkinMasks,
     radius: usize,
 ) -> Result<LinearImage> {
     let w = src.width;
@@ -801,31 +813,128 @@ fn apply_frequency_separation(
 
     let evenness = recipe.retouch.frequency_separation.skin_evenness;
     let tex_preserve = recipe.retouch.frequency_separation.texture_preserve;
+    let mid_smooth = recipe.retouch.skin_finish.mid_tone_smooth;
+    let creamy_glow = recipe.retouch.skin_finish.creamy_glow;
+    let dewy_luster = recipe.retouch.skin_finish.dewy_luster;
+
     let pixels: Vec<[f32; 4]> = (0..n)
         .into_par_iter()
         .map(|idx| {
             let orig = src.pixels[idx];
-            let sw = skin_mask.data[idx];
-            if sw <= 1e-4 { return orig; }
+            let sw = skin_masks.skin.data[idx];
+            let sw_lit = skin_masks.lit.data[idx];
+            if sw <= 1e-4 && sw_lit <= 1e-4 {
+                return orig;
+            }
             let low = [low_r.data[idx], low_g.data[idx], low_b.data[idx]];
             let even = [even_r.data[idx], even_g.data[idx], even_b.data[idx]];
-            let y = guidance.data[idx];
+            let y0 = guidance.data[idx];
             let low_y = linear_luma(low);
             let even_y = linear_luma(even);
-            // Smooth chroma independently. Never replace facial shading with
-            // the large-radius average. Bound fine luma changes to 6% and
-            // fade them out entirely at edges. Keep the WGSL path in sync.
-            let edge = (y - low_y).abs() / (y + low_y + 0.01);
-            let blend = sw * evenness * (1.0 - smoothstep(0.08, 0.32, edge));
-            let dy = ((low_y - y) * (1.0 - tex_preserve)).clamp(-0.06*y, 0.06*y);
-            let mut out = orig;
-            for c in 0..3 {
-                let fine = (low[c]-low_y) - (orig[c]-y);
-                let coarse = (even[c]-even_y) - (low[c]-low_y);
-                let chroma = fine * (1.0 - tex_preserve) + coarse;
-                out[c] = (orig[c] + blend * (chroma + dy)).clamp(0.0, 1.0);
+            let edge = (y0 - low_y).abs() / (y0 + low_y + 0.01);
+            let edge_protect = 1.0 - smoothstep(0.08, 0.32, edge);
+            let mut rgb = [orig[0], orig[1], orig[2]];
+
+            // 2a: Classic edge-preserving chroma & bounded fine-detail frequency separation.
+            // Keep the WGSL path (`freq_sep_retouch.wgsl`) strictly in sync.
+            if evenness > 1e-4 && sw > 1e-4 {
+                let blend = sw * evenness * edge_protect;
+                let dy = ((low_y - y0) * (1.0 - tex_preserve)).clamp(-0.06 * y0, 0.06 * y0);
+                for c in 0..3 {
+                    let fine = (low[c] - low_y) - (rgb[c] - y0);
+                    let coarse = (even[c] - even_y) - (low[c] - low_y);
+                    let chroma = fine * (1.0 - tex_preserve) + coarse;
+                    rgb[c] = (rgb[c] + blend * (chroma + dy)).clamp(0.0, 1.0);
+                }
             }
-            out
+
+            // 2b: Mid-frequency shading softening (dewy/hydrated skin smoothing)
+            // Softens patchy midtone transitions while keeping strong contours and fine pores.
+            if mid_smooth > 1e-4 && sw > 1e-4 {
+                let mid_edge = (low_y - even_y).abs() / (low_y + even_y + 0.02);
+                let struct_protect = edge_protect * (1.0 - smoothstep(0.14, 0.42, mid_edge));
+                let mid_blend = sw * mid_smooth * struct_protect;
+                if mid_blend > 1e-5 {
+                    let y_cur = linear_luma(rgb);
+                    let mid_dy = (even_y - low_y).clamp(-0.18 * y_cur, 0.24 * y_cur);
+                    let luma_scale = (y_cur + mid_blend * mid_dy) / y_cur.max(1e-4);
+                    for c in 0..3 {
+                        rgb[c] = (rgb[c] * luma_scale).clamp(0.0, 1.0);
+                    }
+                    let chroma_blend = mid_blend * 0.45;
+                    let sy = linear_luma(rgb);
+                    for c in 0..3 {
+                        let target_c = even[c] - even_y;
+                        let cur_c = rgb[c] - sy;
+                        rgb[c] = (rgb[c] + chroma_blend * (target_c - cur_c)).clamp(0.0, 1.0);
+                    }
+                }
+            }
+
+            // 2c: Creamy subsurface-like velvet glow (skin-confined soft-focus diffusion)
+            if creamy_glow > 1e-4 && sw > 1e-4 {
+                let glow_w = sw * creamy_glow * (0.45 + 0.55 * edge_protect);
+                if glow_w > 1e-5 {
+                    for c in 0..3 {
+                        let s_cur = linear_to_srgb(rgb[c]);
+                        let s_even = linear_to_srgb(even[c]);
+                        let screen_c = 1.0 - (1.0 - s_cur) * (1.0 - s_even * 0.68);
+                        let veil_c = s_cur + 0.28 * (s_even - s_cur);
+                        let creamy_srgb = veil_c + 0.55 * (screen_c - veil_c);
+                        let mixed_srgb = s_cur + glow_w * (creamy_srgb - s_cur);
+                        rgb[c] = soft_shoulder(srgb_to_linear(mixed_srgb));
+                    }
+                }
+            }
+
+            // 2d: Dewy specular luster (+1) or matte-velvet anti-shine (-1) on lit skin planes
+            if dewy_luster.abs() > 1e-4 && sw_lit > 1e-4 {
+                let y_cur = linear_luma(rgb);
+                let rel_y = y_cur / even_y.max(0.02);
+                if dewy_luster > 0.0 {
+                    let spec_gate = smoothstep(0.98, 1.28, rel_y)
+                        * smoothstep(0.06, 0.18, y_cur)
+                        * (1.0 - smoothstep(0.82, 0.98, y_cur));
+                    let broad_sheen = smoothstep(0.20, 0.55, linear_to_srgb(even_y))
+                        * smoothstep(0.92, 1.12, rel_y);
+                    let dewy_w = sw_lit * dewy_luster * (0.65 * spec_gate + 0.35 * broad_sheen);
+                    if dewy_w > 1e-5 {
+                        let gain = 1.0 + 0.42 * dewy_w;
+                        let lifted = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
+                        let neutral = linear_luma(lifted);
+                        let desat = 0.18 * dewy_w;
+                        for c in 0..3 {
+                            let mixed = lifted[c] * (1.0 - desat) + neutral * desat;
+                            rgb[c] = soft_shoulder(mixed);
+                        }
+                    }
+                } else {
+                    let matte = -dewy_luster;
+                    let local_peak =
+                        smoothstep(1.06, 1.38, rel_y) * smoothstep(0.18, 0.45, y_cur);
+                    let broad_glare = smoothstep(0.35, 0.72, y_cur);
+                    let peak_w = sw_lit * matte * local_peak;
+                    let glare_w = sw_lit * matte * broad_glare;
+                    if peak_w > 1e-5 {
+                        let blend = 0.72 * peak_w;
+                        for c in 0..3 {
+                            let target = rgb[c].min(even[c] * 1.08);
+                            rgb[c] = (rgb[c] + blend * (target - rgb[c])).clamp(0.0, 1.0);
+                        }
+                    }
+                    if glare_w > 1e-5 {
+                        let atten = 1.0 - 0.26 * glare_w;
+                        let y_mid = linear_luma(rgb);
+                        let chroma_boost = 1.0 + 0.16 * glare_w;
+                        for c in 0..3 {
+                            let ch = rgb[c] - y_mid;
+                            rgb[c] = ((y_mid + ch * chroma_boost) * atten).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+
+            [rgb[0], rgb[1], rgb[2], orig[3]]
         })
         .collect();
 

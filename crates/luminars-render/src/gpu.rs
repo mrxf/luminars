@@ -14,7 +14,7 @@
 
 use crate::backend::{RenderBackend, RenderInput};
 use crate::cpu::PatchRadii;
-use crate::portrait::{heal_spots, protected_skin};
+use crate::portrait::{heal_spots, protected_skin_masks};
 use crate::curve::{BakedToneCurve, ResolvedGeometry};
 use crate::tiling::plan_tiles;
 use bytemuck::{Pod, Zeroable};
@@ -118,13 +118,17 @@ struct RetouchUniforms {
     texture_preserve: f32,
 
     eye_brighten: f32,
-
     teeth_whiten: f32,
     has_skin_mask: u32,
     has_eye_mask: u32,
 
     has_teeth_mask: u32,
     fs_enabled: u32,
+    mid_tone_smooth: f32,
+    creamy_glow: f32,
+
+    dewy_luster: f32,
+    skin_finish_enabled: u32,
     _pad0: u32,
     _pad1: u32,
 }
@@ -865,8 +869,16 @@ impl WgpuBackend {
         let vec4_bytes = (n * std::mem::size_of::<[f32; 4]>()) as u64;
         let f32_bytes = (n * std::mem::size_of::<f32>()) as u64;
 
-        let skin = skin_coarse.map(|m| protected_skin(patch, m, radii.mask_gf_radius)).transpose()?;
-        let healed = heal_spots(patch, skin.as_ref(), blemish_mask, &recipe.retouch.auto_blemish_removal, radii.heal_radius);
+        let skin_masks = skin_coarse
+            .map(|m| protected_skin_masks(patch, m, radii.mask_gf_radius))
+            .transpose()?;
+        let healed = heal_spots(
+            patch,
+            skin_masks.as_ref().map(|m| &m.skin),
+            blemish_mask,
+            &recipe.retouch.auto_blemish_removal,
+            radii.heal_radius,
+        );
         let src_buf = self.upload_storage_slice("patch-src", &healed.pixels);
         let did_heal = matches!(healed, std::borrow::Cow::Owned(_));
         drop(healed);
@@ -888,13 +900,23 @@ impl WgpuBackend {
 
         let eye_active = recipe.retouch.eye_brighten > 1e-4 && eye_coarse.is_some();
         let teeth_active = recipe.retouch.teeth_whiten > 1e-4 && teeth_coarse.is_some();
-        let (skin_f32_buf, masks_vec4_buf) = if let Some(mask) = &skin {
-            let packed: Vec<_> = mask.data.iter().map(|&sw| [sw, 0.0, 0.0, 0.0]).collect();
-            (self.upload_storage_slice("skin-f32", &mask.data),
-             self.upload_storage_slice("masks-vec4", &packed))
+        let (skin_f32_buf, masks_vec4_buf) = if let Some(masks) = &skin_masks {
+            let packed: Vec<_> = masks
+                .skin
+                .data
+                .iter()
+                .zip(&masks.lit.data)
+                .map(|(&sw, &sw_lit)| [sw, sw_lit, 0.0, 0.0])
+                .collect();
+            (
+                self.upload_storage_slice("skin-f32", &masks.skin.data),
+                self.upload_storage_slice("masks-vec4", &packed),
+            )
         } else {
-            (self.create_storage_buf("skin-f32", f32_bytes, false),
-             self.create_storage_buf("masks-vec4", vec4_bytes, false))
+            (
+                self.create_storage_buf("skin-f32", f32_bytes, false),
+                self.create_storage_buf("masks-vec4", vec4_bytes, false),
+            )
         };
 
         if eye_active || teeth_active {
@@ -1270,21 +1292,25 @@ impl WgpuBackend {
             }
         }
 
-        // ---- Stage 2 & 2b: Frequency Separation + Eye/Teeth Retouch ----
-        let fs_enabled = recipe.retouch.frequency_separation.skin_evenness > 1e-4 && skin.is_some();
-        if fs_enabled || eye_active || teeth_active {
-            let low_rgb_buf = if fs_enabled {
+        // ---- Stage 2 & 2b: Frequency Separation + Creamy/Dewy Skin Finish + Eye/Teeth Retouch ----
+        let fs_enabled =
+            recipe.retouch.frequency_separation.skin_evenness > 1e-4 && skin_masks.is_some();
+        let skin_finish_enabled =
+            !recipe.retouch.skin_finish.is_noop() && skin_masks.is_some();
+        let skin_stage_active = fs_enabled || skin_finish_enabled;
+        if skin_stage_active || eye_active || teeth_active {
+            let low_rgb_buf = if skin_stage_active {
                 self.create_storage_buf("low-rgb", vec4_bytes, false)
             } else {
                 self.upload_storage_slice("low-dummy", &[[0.0f32; 4]; 1])
             };
-            let even_rgb_buf = if fs_enabled {
+            let even_rgb_buf = if skin_stage_active {
                 self.create_storage_buf("even-rgb", vec4_bytes, false)
             } else {
                 self.upload_storage_slice("even-dummy", &[[0.0f32; 4]; 1])
             };
 
-            if fs_enabled {
+            if skin_stage_active {
                 let low_ch_buf = self.create_storage_buf("fs-low-ch", f32_bytes, false);
 
                 self.dispatch_guided_step(
@@ -1363,6 +1389,10 @@ impl WgpuBackend {
                 has_eye_mask: u32::from(eye_coarse.is_some()),
                 has_teeth_mask: u32::from(teeth_coarse.is_some()),
                 fs_enabled: u32::from(fs_enabled),
+                mid_tone_smooth: recipe.retouch.skin_finish.mid_tone_smooth,
+                creamy_glow: recipe.retouch.skin_finish.creamy_glow,
+                dewy_luster: recipe.retouch.skin_finish.dewy_luster,
+                skin_finish_enabled: u32::from(skin_finish_enabled),
                 _pad0: 0,
                 _pad1: 0,
             };

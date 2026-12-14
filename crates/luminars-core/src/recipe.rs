@@ -214,6 +214,9 @@ impl Recipe {
             0.002,
             0.05,
         )?;
+        check("retouch.skin_finish.mid_tone_smooth", r.skin_finish.mid_tone_smooth, 0.0, 1.0)?;
+        check("retouch.skin_finish.creamy_glow", r.skin_finish.creamy_glow, 0.0, 1.0)?;
+        check("retouch.skin_finish.dewy_luster", r.skin_finish.dewy_luster, -1.0, 1.0)?;
         check("retouch.gray_hair_removal.strength", r.gray_hair_removal.strength, 0.0, 1.0)?;
         check("retouch.gray_hair_removal.threshold", r.gray_hair_removal.threshold, 0.0, 1.0)?;
         check("retouch.hair_recolor.strength", r.hair_recolor.strength, 0.0, 1.0)?;
@@ -651,6 +654,8 @@ pub struct RetouchPipeline {
     pub auto_blemish_removal: BlemishRemovalConfig,
     /// Edge-preserving Frequency Separation skin smoothing (high-frequency pore preservation).
     pub frequency_separation: FrequencySeparationConfig,
+    /// Creamy / dewy skin texture finish (mid-tone shading softening, velvet glow, specular luster).
+    pub skin_finish: SkinFinishConfig,
     /// Brighten sclera / catchlights inside semantic eye mask (`[0.0, 1.0]`).
     pub eye_brighten: f32,
     /// Neutralize yellow cast and lift luminance inside teeth mask (`[0.0, 1.0]`).
@@ -742,6 +747,30 @@ impl Default for FrequencySeparationConfig {
             texture_preserve: 0.85,
             radius_ratio: 0.012,
         }
+    }
+}
+
+/// Creamy / dewy skin texture finish controls (applied inside semantic skin mask).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct SkinFinishConfig {
+    /// Mid-frequency shading softening for dewy/hydrated skin smoothing (`[0.0, 1.0]`).
+    /// Smooths uneven skin transitions while preserving strong facial edges and fine pores.
+    pub mid_tone_smooth: f32,
+    /// Creamy subsurface-like soft-focus glow inside skin (`[0.0, 1.0]`).
+    /// Adds velvety diffusion and lifts harsh micro-shadows without hazing eyes, lashes, or hair.
+    pub creamy_glow: f32,
+    /// Specular luster control on lit skin planes (`[-1.0, +1.0]`).
+    /// Positive values add hydrated dewy sheen with highlight shoulder protection;
+    /// negative values suppress oily shine into a matte-velvet finish.
+    pub dewy_luster: f32,
+}
+
+impl SkinFinishConfig {
+    pub fn is_noop(&self) -> bool {
+        self.mid_tone_smooth <= 1e-4
+            && self.creamy_glow <= 1e-4
+            && self.dewy_luster.abs() <= 1e-4
     }
 }
 
@@ -943,5 +972,31 @@ mod tests {
             height: 0.5,
         });
         assert!(recipe.validate().is_err());
+    }
+
+    #[test]
+    fn skin_finish_defaults_and_limits() {
+        let mut recipe: Recipe = serde_json::from_str(r#"{"retouch":{"eye_brighten":0.1}}"#).unwrap();
+        assert!(recipe.retouch.skin_finish.is_noop());
+        recipe.retouch.skin_finish.mid_tone_smooth = 0.6;
+        recipe.retouch.skin_finish.creamy_glow = 0.45;
+        recipe.retouch.skin_finish.dewy_luster = -0.5;
+        assert!(!recipe.retouch.skin_finish.is_noop());
+        recipe.validate().unwrap();
+
+        for (field, val) in [
+            ("mid_tone_smooth", -0.1),
+            ("mid_tone_smooth", 1.1),
+            ("creamy_glow", -0.1),
+            ("creamy_glow", 1.1),
+            ("dewy_luster", -1.1),
+            ("dewy_luster", 1.1),
+        ] {
+            let bad: Recipe = serde_json::from_value(serde_json::json!({
+                "retouch": { "skin_finish": { (field): val } }
+            }))
+            .unwrap();
+            assert!(bad.validate().is_err(), "expected {field}={val} to fail validation");
+        }
     }
 }
