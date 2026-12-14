@@ -6,6 +6,10 @@ Detailed design context and verification logs for each milestone live in [`docs/
 ## [Unreleased]
 
 ### Added
+- **Iteration 005** ([docs/iterations/005-lightroom-standard-panels.md](docs/iterations/005-lightroom-standard-panels.md)):
+  - Added full Lightroom Basic, Color, Detail, Geometry, and Effects controls to `Recipe v1` (100% backward-compatible defaults): `brightness`, `whites`, `blacks`, `dehaze`, 8-band `hsl` mixer, parametric + monotone cubic point `tone_curve` (RGB & R/G/B), 3-way `color_grading` wheels, `detail.{clarity, texture, sharpening, denoise}`, `geometry.{crop, straighten_deg, rotate_90, flip_*}`, and post-crop `effects.{vignette, grain}`.
+  - Implemented all new panels across both `CpuBackend` and 8 WGSL Compute Shaders (`detail_enhance.wgsl`, `geometry.wgsl`, `effects.wgsl`, plus upgraded `color_grade.wgsl` & `guided_filter.wgsl`).
+  - Expanded Vulkan GPU vs CPU and halo-tiled regression test suite verifying `< 1e-3` parity across all 8 shaders.
 - **Iteration 004** ([docs/iterations/004-raw-decoder-rawler.md](docs/iterations/004-raw-decoder-rawler.md)):
   - Added optional pure-Rust camera RAW decoding (`--features raw`) powered by `rawler 0.8` (ARW, CR2, CR3, NEF, DNG, RAF/X-Trans, ORF, RW2, PEF, SRW, 3FR, IIQ).
   - Configured `RawDevelop` to stop prior to sRGB gamma encoding, feeding sensor-calibrated linear Rec.709 `f32` directly into `LinearImage` with full 8-state EXIF orientation handling.

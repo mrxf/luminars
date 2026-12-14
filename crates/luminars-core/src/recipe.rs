@@ -5,6 +5,7 @@
 //! 60MP full-resolution exports.
 
 use crate::error::{LuminarsError, Result};
+use crate::inspection::NormalizedRect;
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -20,12 +21,18 @@ pub struct Recipe {
     /// Optional human/agent note describing the aesthetic intent of this recipe.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Linear-light color grading & tone mapping controls.
+    /// Basic tone, white balance, 8-channel HSL mixer, tone curve, color grading, and 3D LUT.
     pub color: ColorPipeline,
-    /// Semantic skin smoothing, texture retention, and localized enhancement.
+    /// Presence & detail controls: clarity, texture, edge-masked sharpening, and luma/chroma denoise.
+    pub detail: DetailPipeline,
+    /// Semantic skin smoothing, texture retention, and localized portrait enhancement.
     pub retouch: RetouchPipeline,
     /// Semantic facial geometry warping (applied via smooth inverse displacement field).
     pub liquify: LiquifyPipeline,
+    /// Framing & transform: crop, horizon straightening, 90-degree rotation, and flips.
+    pub geometry: GeometryPipeline,
+    /// Post-crop optical/film effects: vignette and deterministic film grain.
+    pub effects: EffectsPipeline,
     /// Export configuration (bit depth, JPEG quality).
     pub output: OutputOptions,
 }
@@ -36,8 +43,11 @@ impl Default for Recipe {
             schema_version: RECIPE_SCHEMA_VERSION,
             note: None,
             color: ColorPipeline::default(),
+            detail: DetailPipeline::default(),
             retouch: RetouchPipeline::default(),
             liquify: LiquifyPipeline::default(),
+            geometry: GeometryPipeline::default(),
+            effects: EffectsPipeline::default(),
             output: OutputOptions::default(),
         }
     }
@@ -67,13 +77,18 @@ impl Recipe {
             Ok(())
         };
 
+        // ---- Color Pipeline ----
         let c = &self.color;
         check("color.exposure", c.exposure, -5.0, 5.0)?;
+        check("color.brightness", c.brightness, -1.0, 1.0)?;
         check("color.temp_offset", c.temp_offset, -2000.0, 2000.0)?;
         check("color.tint", c.tint, -1.0, 1.0)?;
         check("color.contrast", c.contrast, -1.0, 1.0)?;
         check("color.highlights", c.highlights, -1.0, 1.0)?;
         check("color.shadows", c.shadows, -1.0, 1.0)?;
+        check("color.whites", c.whites, -1.0, 1.0)?;
+        check("color.blacks", c.blacks, -1.0, 1.0)?;
+        check("color.dehaze", c.dehaze, -1.0, 1.0)?;
         check("color.vibrance", c.vibrance, -1.0, 1.0)?;
         check("color.saturation", c.saturation, -1.0, 1.0)?;
         check("color.skin_tone.hue_shift", c.skin_tone.hue_shift, -30.0, 30.0)?;
@@ -81,6 +96,83 @@ impl Recipe {
         check("color.skin_tone.luminance", c.skin_tone.luminance, -1.0, 1.0)?;
         check("color.lut_strength", c.lut_strength, 0.0, 1.0)?;
 
+        for (band_name, band) in c.hsl.named_bands() {
+            check(&format!("color.hsl.{band_name}.hue"), band.hue, -30.0, 30.0)?;
+            check(
+                &format!("color.hsl.{band_name}.saturation"),
+                band.saturation,
+                -1.0,
+                1.0,
+            )?;
+            check(
+                &format!("color.hsl.{band_name}.luminance"),
+                band.luminance,
+                -1.0,
+                1.0,
+            )?;
+        }
+
+        let tc = &c.tone_curve;
+        check("color.tone_curve.highlights", tc.highlights, -1.0, 1.0)?;
+        check("color.tone_curve.lights", tc.lights, -1.0, 1.0)?;
+        check("color.tone_curve.darks", tc.darks, -1.0, 1.0)?;
+        check("color.tone_curve.shadows", tc.shadows, -1.0, 1.0)?;
+        for (ch_name, pts) in [
+            ("rgb", &tc.rgb),
+            ("red", &tc.red),
+            ("green", &tc.green),
+            ("blue", &tc.blue),
+        ] {
+            if pts.len() > 32 {
+                return Err(LuminarsError::InvalidRecipe(format!(
+                    "color.tone_curve.{ch_name} supports at most 32 control points, got {}",
+                    pts.len()
+                )));
+            }
+            for (i, &[x, y]) in pts.iter().enumerate() {
+                check(&format!("color.tone_curve.{ch_name}[{i}].x"), x, 0.0, 1.0)?;
+                check(&format!("color.tone_curve.{ch_name}[{i}].y"), y, 0.0, 1.0)?;
+            }
+        }
+
+        let cg = &c.color_grading;
+        for (w_name, wheel) in [
+            ("shadows", &cg.shadows),
+            ("midtones", &cg.midtones),
+            ("highlights", &cg.highlights),
+        ] {
+            check(&format!("color.color_grading.{w_name}.hue"), wheel.hue, 0.0, 360.0)?;
+            check(
+                &format!("color.color_grading.{w_name}.saturation"),
+                wheel.saturation,
+                0.0,
+                1.0,
+            )?;
+            check(
+                &format!("color.color_grading.{w_name}.luminance"),
+                wheel.luminance,
+                -1.0,
+                1.0,
+            )?;
+        }
+        check("color.color_grading.balance", cg.balance, -1.0, 1.0)?;
+
+        // ---- Detail Pipeline ----
+        let d = &self.detail;
+        check("detail.clarity", d.clarity, -1.0, 1.0)?;
+        check("detail.texture", d.texture, -1.0, 1.0)?;
+        check("detail.sharpening.amount", d.sharpening.amount, 0.0, 1.5)?;
+        check(
+            "detail.sharpening.radius_ratio",
+            d.sharpening.radius_ratio,
+            0.001,
+            0.015,
+        )?;
+        check("detail.sharpening.masking", d.sharpening.masking, 0.0, 1.0)?;
+        check("detail.denoise.luminance", d.denoise.luminance, 0.0, 1.0)?;
+        check("detail.denoise.color", d.denoise.color, 0.0, 1.0)?;
+
+        // ---- Retouch Pipeline ----
         let r = &self.retouch;
         check(
             "retouch.auto_blemish_removal.threshold",
@@ -115,12 +207,45 @@ impl Recipe {
         check("retouch.eye_brighten", r.eye_brighten, 0.0, 1.0)?;
         check("retouch.teeth_whiten", r.teeth_whiten, 0.0, 1.0)?;
 
+        // ---- Liquify Pipeline ----
         let l = &self.liquify;
         check("liquify.jawline_slim", l.jawline_slim, -1.0, 1.0)?;
         check("liquify.cheekbone_reduce", l.cheekbone_reduce, -1.0, 1.0)?;
         check("liquify.eye_enlarge", l.eye_enlarge, -0.5, 1.0)?;
         check("liquify.nose_slim", l.nose_slim, -0.5, 1.0)?;
 
+        // ---- Geometry Pipeline ----
+        let g = &self.geometry;
+        check("geometry.straighten_deg", g.straighten_deg, -45.0, 45.0)?;
+        if !matches!(g.rotate_90, -270 | -180 | -90 | 0 | 90 | 180 | 270) {
+            return Err(LuminarsError::InvalidRecipe(format!(
+                "geometry.rotate_90 must be a multiple of 90 in [-270, 270], got {}",
+                g.rotate_90
+            )));
+        }
+        if let Some(crop) = g.crop {
+            check("geometry.crop.x", crop.x, 0.0, 0.99)?;
+            check("geometry.crop.y", crop.y, 0.0, 0.99)?;
+            check("geometry.crop.width", crop.width, 0.01, 1.0)?;
+            check("geometry.crop.height", crop.height, 0.01, 1.0)?;
+            if crop.x + crop.width > 1.001 || crop.y + crop.height > 1.001 {
+                return Err(LuminarsError::InvalidRecipe(
+                    "geometry.crop rectangle exceeds normalized [0, 1] image bounds".into(),
+                ));
+            }
+        }
+
+        // ---- Effects Pipeline ----
+        let e = &self.effects;
+        check("effects.vignette.amount", e.vignette.amount, -1.0, 1.0)?;
+        check("effects.vignette.midpoint", e.vignette.midpoint, 0.0, 1.0)?;
+        check("effects.vignette.feather", e.vignette.feather, 0.1, 1.0)?;
+        check("effects.vignette.roundness", e.vignette.roundness, -1.0, 1.0)?;
+        check("effects.grain.amount", e.grain.amount, 0.0, 1.0)?;
+        check("effects.grain.size", e.grain.size, 0.5, 3.0)?;
+        check("effects.grain.roughness", e.grain.roughness, 0.0, 1.0)?;
+
+        // ---- Output ----
         if !(1..=100).contains(&self.output.jpeg_quality) {
             return Err(LuminarsError::InvalidRecipe(format!(
                 "output.jpeg_quality must be in [1, 100], got {}",
@@ -132,12 +257,14 @@ impl Recipe {
     }
 }
 
-/// Linear-light global and skin-targeted color grading controls.
+/// Linear-light global tone, white balance, 8-band HSL mixer, tone curve, color grading, and 3D LUT.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct ColorPipeline {
     /// Exposure compensation in photographic stops (`[-5.0, +5.0]`, applied as `rgb * 2^exposure` in linear light).
     pub exposure: f32,
+    /// Perceptual midtone brightness (`[-1.0, +1.0]`; lifts/deepens midtones while pinning black=0 and white=1).
+    pub brightness: f32,
     /// White balance temperature shift in Kelvin-like delta (`[-2000, +2000]`; negative = cooler, positive = warmer).
     pub temp_offset: f32,
     /// Green-magenta tint shift (`[-1.0, +1.0]`; negative = greener, positive = magenta).
@@ -148,12 +275,24 @@ pub struct ColorPipeline {
     pub highlights: f32,
     /// Shadow lift / deepen (`[-1.0, +1.0]`).
     pub shadows: f32,
+    /// White point endpoint adjustment (`[-1.0, +1.0]`).
+    pub whites: f32,
+    /// Black point endpoint adjustment (`[-1.0, +1.0]`).
+    pub blacks: f32,
+    /// Atmospheric dehaze / haze addition (`[-1.0, +1.0]`; positive removes mist and restores contrast/chroma).
+    pub dehaze: f32,
     /// Intelligent saturation favoring less-saturated tones while protecting skin (`[-1.0, +1.0]`).
     pub vibrance: f32,
     /// Uniform saturation shift (`[-1.0, +1.0]`).
     pub saturation: f32,
-    /// Targeted HSL controls restricted to skin hues / semantic skin mask.
+    /// Standard Lightroom 8-band HSL color mixer (Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta).
+    pub hsl: HslMixer,
+    /// Targeted HSL controls restricted to semantic skin mask.
     pub skin_tone: SkinToneAdjust,
+    /// Parametric and/or point-based RGB & per-channel Tone Curve.
+    pub tone_curve: ToneCurve,
+    /// Three-way split toning / Color Grading wheels (Shadows, Midtones, Highlights + Balance).
+    pub color_grading: ColorGrading,
     /// Optional path to an Adobe `.cube` 3D LUT file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lut_path: Option<PathBuf>,
@@ -165,17 +304,156 @@ impl Default for ColorPipeline {
     fn default() -> Self {
         Self {
             exposure: 0.0,
+            brightness: 0.0,
             temp_offset: 0.0,
             tint: 0.0,
             contrast: 0.0,
             highlights: 0.0,
             shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            dehaze: 0.0,
             vibrance: 0.0,
             saturation: 0.0,
+            hsl: HslMixer::default(),
             skin_tone: SkinToneAdjust::default(),
+            tone_curve: ToneCurve::default(),
+            color_grading: ColorGrading::default(),
             lut_path: None,
             lut_strength: 1.0,
         }
+    }
+}
+
+/// Per-hue-band HSL adjustment (`hue` in degrees, `saturation` and `luminance` in `[-1.0, +1.0]`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct HslBand {
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+impl HslBand {
+    pub fn is_noop(&self) -> bool {
+        self.hue.abs() < 1e-4 && self.saturation.abs() < 1e-4 && self.luminance.abs() < 1e-4
+    }
+}
+
+/// Lightroom 8-channel HSL Color Mixer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct HslMixer {
+    pub red: HslBand,
+    pub orange: HslBand,
+    pub yellow: HslBand,
+    pub green: HslBand,
+    pub aqua: HslBand,
+    pub blue: HslBand,
+    pub purple: HslBand,
+    pub magenta: HslBand,
+}
+
+impl HslMixer {
+    pub fn bands_array(&self) -> [HslBand; 8] {
+        [
+            self.red,
+            self.orange,
+            self.yellow,
+            self.green,
+            self.aqua,
+            self.blue,
+            self.purple,
+            self.magenta,
+        ]
+    }
+
+    pub fn named_bands(&self) -> [(&'static str, &HslBand); 8] {
+        [
+            ("red", &self.red),
+            ("orange", &self.orange),
+            ("yellow", &self.yellow),
+            ("green", &self.green),
+            ("aqua", &self.aqua),
+            ("blue", &self.blue),
+            ("purple", &self.purple),
+            ("magenta", &self.magenta),
+        ]
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.bands_array().iter().all(|b| b.is_noop())
+    }
+}
+
+/// Parametric + point-based Tone Curve (RGB master + independent R/G/B channels).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct ToneCurve {
+    /// Parametric highlight region curve (`[-1.0, +1.0]`).
+    pub highlights: f32,
+    /// Parametric light-midtone region curve (`[-1.0, +1.0]`).
+    pub lights: f32,
+    /// Parametric dark-midtone region curve (`[-1.0, +1.0]`).
+    pub darks: f32,
+    /// Parametric shadow region curve (`[-1.0, +1.0]`).
+    pub shadows: f32,
+    /// Optional master RGB point curve control knots `[x, y]` in `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rgb: Vec<[f32; 2]>,
+    /// Optional Red channel point curve knots `[x, y]` in `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red: Vec<[f32; 2]>,
+    /// Optional Green channel point curve knots `[x, y]` in `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub green: Vec<[f32; 2]>,
+    /// Optional Blue channel point curve knots `[x, y]` in `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blue: Vec<[f32; 2]>,
+}
+
+impl ToneCurve {
+    pub fn is_noop(&self) -> bool {
+        self.highlights.abs() < 1e-4
+            && self.lights.abs() < 1e-4
+            && self.darks.abs() < 1e-4
+            && self.shadows.abs() < 1e-4
+            && self.rgb.is_empty()
+            && self.red.is_empty()
+            && self.green.is_empty()
+            && self.blue.is_empty()
+    }
+}
+
+/// Single Lightroom Color Grading wheel (`hue` in `[0, 360]`, `saturation` in `[0, 1]`, `luminance` in `[-1, 1]`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct ColorWheel {
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+impl ColorWheel {
+    pub fn is_noop(&self) -> bool {
+        self.saturation.abs() < 1e-4 && self.luminance.abs() < 1e-4
+    }
+}
+
+/// Three-way Color Grading (Split Toning across Shadows, Midtones, Highlights).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct ColorGrading {
+    pub shadows: ColorWheel,
+    pub midtones: ColorWheel,
+    pub highlights: ColorWheel,
+    /// Shifts tonal balance between shadows and highlights (`[-1.0, +1.0]`).
+    pub balance: f32,
+}
+
+impl ColorGrading {
+    pub fn is_noop(&self) -> bool {
+        self.shadows.is_noop() && self.midtones.is_noop() && self.highlights.is_noop()
     }
 }
 
@@ -189,6 +467,60 @@ pub struct SkinToneAdjust {
     pub saturation: f32,
     /// Skin brightness lift (`[-1.0, +1.0]`).
     pub luminance: f32,
+}
+
+/// Lightroom Presence & Detail controls: Clarity, Texture, Sharpening, and Denoise.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct DetailPipeline {
+    /// Mid-frequency local contrast (`[-1.0, +1.0]`; positive adds punch, negative softens dreamy glow).
+    pub clarity: f32,
+    /// Fine micro-contrast (`[-1.0, +1.0]`; accentuates or softens fine surface detail without haloing).
+    pub texture: f32,
+    /// Edge-masked luminance Unsharp Mask sharpening.
+    pub sharpening: SharpenConfig,
+    /// Edge-preserving luminance and color (chroma) noise reduction.
+    pub denoise: DenoiseConfig,
+}
+
+impl DetailPipeline {
+    pub fn is_noop(&self) -> bool {
+        self.clarity.abs() < 1e-4
+            && self.texture.abs() < 1e-4
+            && self.sharpening.amount < 1e-4
+            && self.denoise.luminance < 1e-4
+            && self.denoise.color < 1e-4
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct SharpenConfig {
+    /// Sharpening strength (`[0.0, 1.5]`).
+    pub amount: f32,
+    /// Resolution-independent sharpening radius relative to image short edge (`[0.001, 0.015]`).
+    pub radius_ratio: f32,
+    /// Edge masking (`[0.0, 1.0]`; higher values restrict sharpening to strong edges, protecting smooth skin/sky).
+    pub masking: f32,
+}
+
+impl Default for SharpenConfig {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            radius_ratio: 0.0025,
+            masking: 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct DenoiseConfig {
+    /// Edge-preserving luminance noise reduction (`[0.0, 1.0]`).
+    pub luminance: f32,
+    /// Chroma (color blotch) noise reduction preserving luminance sharpness (`[0.0, 1.0]`).
+    pub color: f32,
 }
 
 /// Semantic portrait retouching controls.
@@ -272,6 +604,107 @@ impl LiquifyPipeline {
     }
 }
 
+/// Framing & geometric transform controls (applied after semantic liquify, before post-crop effects).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct GeometryPipeline {
+    /// Optional normalized crop rectangle in `[0.0, 1.0]` coordinates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop: Option<NormalizedRect>,
+    /// Fine horizon straightening angle in degrees (`[-45.0, +45.0]`; positive = clockwise).
+    pub straighten_deg: f32,
+    /// Automatically zoom/inscribe after straightening so no black corners appear (default: `true`).
+    pub auto_crop_straighten: bool,
+    /// Lossless quarter-turn rotation (`-270, -180, -90, 0, 90, 180, 270`, clockwise).
+    pub rotate_90: i32,
+    /// Mirror image horizontally.
+    pub flip_horizontal: bool,
+    /// Mirror image vertically.
+    pub flip_vertical: bool,
+}
+
+impl Default for GeometryPipeline {
+    fn default() -> Self {
+        Self {
+            crop: None,
+            straighten_deg: 0.0,
+            auto_crop_straighten: true,
+            rotate_90: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+        }
+    }
+}
+
+impl GeometryPipeline {
+    pub fn is_noop(&self) -> bool {
+        self.crop.is_none()
+            && self.straighten_deg.abs() < 1e-4
+            && self.rotate_90 == 0
+            && !self.flip_horizontal
+            && !self.flip_vertical
+    }
+}
+
+/// Post-crop optical and film effects (Vignette & Grain).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct EffectsPipeline {
+    pub vignette: VignetteConfig,
+    pub grain: GrainConfig,
+}
+
+impl EffectsPipeline {
+    pub fn is_noop(&self) -> bool {
+        self.vignette.amount.abs() < 1e-4 && self.grain.amount < 1e-4
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct VignetteConfig {
+    /// Post-crop vignette strength (`[-1.0, +1.0]`; negative darkens corners, positive brightens).
+    pub amount: f32,
+    /// Radial midpoint where vignette begins (`[0.0, 1.0]`, default: `0.5`).
+    pub midpoint: f32,
+    /// Transition softness (`[0.1, 1.0]`, default: `0.55`).
+    pub feather: f32,
+    /// Shape roundness (`[-1.0, +1.0]`; `-1` follows image rectangle, `+1` is circular).
+    pub roundness: f32,
+}
+
+impl Default for VignetteConfig {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            midpoint: 0.5,
+            feather: 0.55,
+            roundness: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct GrainConfig {
+    /// Film grain intensity (`[0.0, 1.0]`).
+    pub amount: f32,
+    /// Relative grain particle scale (`[0.5, 3.0]`, default: `1.0`).
+    pub size: f32,
+    /// Grain contrast / clumping roughness (`[0.0, 1.0]`, default: `0.5`).
+    pub roughness: f32,
+}
+
+impl Default for GrainConfig {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            size: 1.0,
+            roughness: 0.5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct OutputOptions {
@@ -306,6 +739,22 @@ mod tests {
     fn out_of_range_exposure_is_rejected() {
         let mut recipe = Recipe::default();
         recipe.color.exposure = 9.0;
+        assert!(recipe.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_crop_or_rotation_is_rejected() {
+        let mut recipe = Recipe::default();
+        recipe.geometry.rotate_90 = 45;
+        assert!(recipe.validate().is_err());
+
+        recipe.geometry.rotate_90 = 0;
+        recipe.geometry.crop = Some(NormalizedRect {
+            x: 0.6,
+            y: 0.0,
+            width: 0.5,
+            height: 0.5,
+        });
         assert!(recipe.validate().is_err());
     }
 }

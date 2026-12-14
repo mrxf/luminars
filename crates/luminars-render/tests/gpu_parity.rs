@@ -137,18 +137,50 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     let (img, analysis, lut) = make_synthetic_scene(96, 96);
 
     let mut recipe = Recipe::default();
+    // Basic Tone & White Balance
     recipe.color.exposure = 0.45;
+    recipe.color.brightness = 0.18;
     recipe.color.temp_offset = -220.0;
     recipe.color.tint = 0.08;
     recipe.color.contrast = 0.15;
     recipe.color.highlights = -0.20;
     recipe.color.shadows = 0.25;
+    recipe.color.whites = 0.15;
+    recipe.color.blacks = -0.10;
+    recipe.color.dehaze = 0.22;
     recipe.color.vibrance = 0.22;
     recipe.color.saturation = 0.06;
+    // 8-Band HSL Mixer
+    recipe.color.hsl.red.hue = -6.0;
+    recipe.color.hsl.orange.luminance = 0.15;
+    recipe.color.hsl.blue.saturation = 0.25;
+    // Skin-Targeted HSL
     recipe.color.skin_tone.hue_shift = -4.0;
     recipe.color.skin_tone.saturation = -0.08;
     recipe.color.skin_tone.luminance = 0.14;
+    // Parametric + Point Tone Curve
+    recipe.color.tone_curve.lights = 0.15;
+    recipe.color.tone_curve.darks = -0.10;
+    recipe.color.tone_curve.rgb = vec![[0.0, 0.02], [0.25, 0.23], [0.75, 0.78], [1.0, 0.99]];
+    recipe.color.tone_curve.blue = vec![[0.0, 0.03], [0.5, 0.50], [1.0, 0.96]];
+    // 3-Way Color Grading (Split Toning)
+    recipe.color.color_grading.shadows.hue = 215.0;
+    recipe.color.color_grading.shadows.saturation = 0.20;
+    recipe.color.color_grading.highlights.hue = 42.0;
+    recipe.color.color_grading.highlights.saturation = 0.15;
+    recipe.color.color_grading.balance = 0.10;
+    // 3D LUT
     recipe.color.lut_strength = 0.65;
+
+    // Presence & Detail Panel
+    recipe.detail.denoise.luminance = 0.25;
+    recipe.detail.denoise.color = 0.40;
+    recipe.detail.clarity = 0.28;
+    recipe.detail.texture = 0.22;
+    recipe.detail.sharpening.amount = 0.45;
+    recipe.detail.sharpening.masking = 0.30;
+
+    // Semantic Portrait Retouching
     recipe.retouch.frequency_separation.skin_evenness = 0.55;
     recipe.retouch.frequency_separation.texture_preserve = 0.82;
     recipe.retouch.auto_blemish_removal.enabled = true;
@@ -156,12 +188,34 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     recipe.retouch.auto_blemish_removal.strength = 0.8;
     recipe.retouch.eye_brighten = 0.45;
     recipe.retouch.teeth_whiten = 0.50;
+
+    // Semantic Liquify
     recipe.liquify.jawline_slim = 0.35;
     recipe.liquify.cheekbone_reduce = 0.20;
     recipe.liquify.eye_enlarge = 0.18;
     recipe.liquify.nose_slim = 0.25;
 
-    // 1. Non-tiled full pipeline parity
+    // Geometry & Framing
+    recipe.geometry.straighten_deg = 3.5;
+    recipe.geometry.auto_crop_straighten = true;
+    recipe.geometry.flip_horizontal = true;
+    recipe.geometry.crop = Some(NormalizedRect {
+        x: 0.05,
+        y: 0.05,
+        width: 0.90,
+        height: 0.90,
+    });
+
+    // Post-Crop Effects (Vignette & Deterministic Film Grain)
+    recipe.effects.vignette.amount = -0.35;
+    recipe.effects.vignette.midpoint = 0.45;
+    recipe.effects.vignette.feather = 0.60;
+    recipe.effects.vignette.roundness = 0.25;
+    recipe.effects.grain.amount = 0.30;
+    recipe.effects.grain.size = 1.4;
+    recipe.effects.grain.roughness = 0.55;
+
+    // 1. Non-tiled full pipeline parity across all 8 WGSL shaders
     let input = RenderInput {
         image: &img,
         recipe: &recipe,

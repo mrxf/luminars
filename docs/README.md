@@ -14,6 +14,7 @@
   - [Iteration 002：接入 ONNX Runtime (`ort`)、BiSeNet 与 MediaPipe FaceMesh](iterations/002-onnx-bisenet-facemesh.md)
   - [Iteration 003：WGSL Compute Shader 全管线对齐与 GPU/CPU 像素级回归测试](iterations/003-wgpu-full-pipeline.md)
   - [Iteration 004：纯 Rust 相机 RAW 线性解码扩展（`rawler`）](iterations/004-raw-decoder-rawler.md)
+  - [Iteration 005：补齐 Lightroom 标准基础面板全套能力](iterations/005-lightroom-standard-panels.md)
 
 ## 维护约定
 

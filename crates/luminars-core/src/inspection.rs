@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Normalized 2D bounding box in `[0.0, 1.0]` image coordinates.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NormalizedRect {
     pub x: f32,
     pub y: f32,
@@ -13,7 +13,7 @@ pub struct NormalizedRect {
 }
 
 /// Normalized 2D point in `[0.0, 1.0]` image coordinates.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NormalizedPoint {
     pub x: f32,
     pub y: f32,

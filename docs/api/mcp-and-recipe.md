@@ -12,30 +12,30 @@
 | --- | --- | --- | --- |
 | `schema_version` | `1` | `1` | 配方 Schema 版本号 |
 | `color.exposure` | `[-5.0, +5.0]` | `0.0` | 线性光曝光补偿（档位 EV，$2^{EV}$） |
-| `color.temp_offset` | `[-2000, +2000]` | `0.0` | 相对色温偏移（负值偏冷去黄，正值偏暖） |
-| `color.tint` | `[-1.0, +1.0]` | `0.0` | 绿—洋红色调偏移 |
+| `color.brightness` | `[-1.0, +1.0]` | `0.0` | 感知中间调亮度（锁死黑白端点） |
+| `color.temp_offset` / `tint` | `[-2000, +2000]` / `[-1, +1]` | `0.0` | 保亮度色温与绿—洋红色调偏移 |
 | `color.contrast` | `[-1.0, +1.0]` | `0.0` | 感知反差 |
-| `color.highlights` | `[-1.0, +1.0]` | `0.0` | 高光压暗/提亮 |
-| `color.shadows` | `[-1.0, +1.0]` | `0.0` | 阴影提亮/压暗 |
-| `color.vibrance` | `[-1.0, +1.0]` | `0.0` | 皮肤保护型自然饱和度 |
-| `color.saturation` | `[-1.0, +1.0]` | `0.0` | 全局饱和度 |
-| `color.skin_tone.hue_shift` | `[-30.0, +30.0]` | `0.0` | 肤色色相微调（度，负值偏粉红，正值偏黄） |
-| `color.skin_tone.saturation` | `[-1.0, +1.0]` | `0.0` | 肤色饱和度 |
-| `color.skin_tone.luminance` | `[-1.0, +1.0]` | `0.0` | 肤色明度提亮 |
-| `color.lut_path` | 可选路径 | `null` | Adobe `.cube` 3D LUT 文件路径 |
-| `color.lut_strength` | `[0.0, 1.0]` | `1.0` | 3D LUT 混合强度 |
-| `retouch.auto_blemish_removal.enabled` | `bool` | `false` | 是否启用自动孤立瑕疵抑制 |
-| `retouch.auto_blemish_removal.threshold` | `[0.0, 1.0]` | `0.45` | 瑕疵检测灵敏度阈值 |
-| `retouch.auto_blemish_removal.strength` | `[0.0, 1.0]` | `0.75` | 瑕疵抑制强度 |
-| `retouch.frequency_separation.skin_evenness` | `[0.0, 1.0]` | `0.0` | 低频光影均匀化磨皮强度 |
-| `retouch.frequency_separation.texture_preserve` | `[0.0, 1.0]` | `0.85` | 高频毛孔质感保留比例 |
-| `retouch.frequency_separation.radius_ratio` | `[0.002, 0.05]` | `0.012` | 相对图像短边的高低频分离半径比例 |
-| `liquify.jawline_slim` | `[-1.0, +1.0]` | `0.0` | 下颌线微收 |
-| `liquify.cheekbone_reduce` | `[-1.0, +1.0]` | `0.0` | 颧骨柔化 |
-| `liquify.eye_enlarge` | `[-0.5, +1.0]` | `0.0` | 眼部微放大 |
-| `liquify.nose_slim` | `[-0.5, +1.0]` | `0.0` | 鼻梁微收 |
-| `output.jpeg_quality` | `1..=100` | `94` | JPEG 导出质量 |
-| `output.bit_depth_16` | `bool` | `false` | PNG/TIFF 导出时是否启用 16-bit 无损精度 |
+| `color.highlights` / `shadows` | `[-1.0, +1.0]` | `0.0` | 高光压暗/提亮、阴影提亮/压暗 |
+| `color.whites` / `blacks` | `[-1.0, +1.0]` | `0.0` | 白场 / 黑场端点调节 |
+| `color.dehaze` | `[-1.0, +1.0]` | `0.0` | 大气去雾 / 柔雾添加 |
+| `color.vibrance` / `saturation` | `[-1.0, +1.0]` | `0.0` | 皮肤保护自然饱和度与全局饱和度 |
+| `color.hsl.{red,orange,yellow,green,aqua,blue,purple,magenta}` | `hue [-30, 30]`, `sat/lum [-1, 1]` | `0.0` | Lightroom 8 色通道独立 HSL 混色器 |
+| `color.skin_tone.{hue_shift,saturation,luminance}` | `[-30, 30]` / `[-1, 1]` | `0.0` | 基于语义皮肤 Mask 的肤色定向精调 |
+| `color.tone_curve.{highlights,lights,darks,shadows}` | `[-1.0, +1.0]` | `0.0` | 参数化 4 区域色调曲线 |
+| `color.tone_curve.{rgb,red,green,blue}` | `[[x, y], ...]` (`<=32` 点) | `[]` | 单调三次样条点曲线（主通道与 R/G/B 分通道） |
+| `color.color_grading.{shadows,midtones,highlights}` + `balance` | `hue [0,360]`, `sat [0,1]`, `lum/bal [-1,1]` | `0.0` | 三向色轮分离色调（阴影/中间调/高光） |
+| `color.lut_path` / `lut_strength` | 路径 / `[0.0, 1.0]` | `null` / `1.0` | Adobe `.cube` 3D LUT 文件与混合强度 |
+| `detail.clarity` / `texture` | `[-1.0, +1.0]` | `0.0` | 清晰度（中频局部反差）与纹理（高频微反差） |
+| `detail.sharpening.{amount,radius_ratio,masking}` | `[0,1.5]` / `[0.001,0.015]` / `[0,1]` | `0 / 0.0025 / 0.25` | 边缘蒙版亮度 USM 锐化 |
+| `detail.denoise.{luminance,color}` | `[0.0, 1.0]` | `0.0` | 边缘保持明度降噪与对手色彩色降噪 |
+| `retouch.auto_blemish_removal.*` | `enabled`, `threshold/strength [0,1]` | `false` | 自动孤立瑕疵抑制 |
+| `retouch.frequency_separation.*` | `skin_evenness`, `texture_preserve`, `radius_ratio` | `0 / 0.85 / 0.012` | 引导滤波高低频磨皮（保毛孔） |
+| `retouch.eye_brighten` / `teeth_whiten` | `[0.0, 1.0]` | `0.0` | 语义眼部提亮与牙齿美白 |
+| `liquify.{jawline_slim,cheekbone_reduce,eye_enlarge,nose_slim}` | `[-1,1]` / `[-0.5,1]` | `0.0` | FaceMesh 锚点驱动平滑液化 |
+| `geometry.{crop,straighten_deg,auto_crop_straighten,rotate_90,flip_*}` | `[-45,45]`, `90°` 倍数 | 无变化 | 归一化裁剪、水平拉直自动去黑角、旋转与镜像 |
+| `effects.vignette.{amount,midpoint,feather,roundness}` | `amount/round [-1,1]` | `0.0` | 裁剪后椭圆形/圆形光学暗角 |
+| `effects.grain.{amount,size,roughness}` | `[0,1]` / `[0.5,3.0]` / `[0,1]` | `0 / 1.0 / 0.5` | 确定性 PCG32 中间调胶片颗粒 |
+| `output.{jpeg_quality,bit_depth_16}` | `1..=100` / `bool` | `94` / `false` | 导出质量与 16-bit PNG/TIFF 开关 |
 
 ---
 

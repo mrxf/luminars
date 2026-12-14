@@ -35,8 +35,14 @@ fn extract_channel(@builtin(global_invocation_id) gid: vec3<u32>) {
         v = px.r;
     } else if (params.mode == 2u) {
         v = px.g;
-    } else {
+    } else if (params.mode == 3u) {
         v = px.b;
+    } else if (params.mode == 4u) {
+        let y = dot(px.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        v = (px.r - y) * 0.5 + 0.5;
+    } else {
+        let y = dot(px.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        v = (px.b - y) * 0.5 + 0.5;
     }
     out_f32[idx] = v;
 }

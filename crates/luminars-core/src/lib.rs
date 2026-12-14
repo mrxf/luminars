@@ -12,6 +12,8 @@ pub use inspection::{FaceSummary, ImageInspection, LabStats, NamedAnchor, Normal
 pub use io::{ImageDecoder, ImageEncoder, Lut3D, OutputFormat, StandardImageIo};
 pub use raw::{RAW_EXTENSIONS, decode_raw_linear, is_raw_enabled, is_raw_path};
 pub use recipe::{
-    BlemishRemovalConfig, ColorPipeline, FrequencySeparationConfig, LiquifyPipeline, OutputOptions,
-    RECIPE_SCHEMA_VERSION, Recipe, RetouchPipeline, SkinToneAdjust,
+    BlemishRemovalConfig, ColorGrading, ColorPipeline, ColorWheel, DenoiseConfig, DetailPipeline,
+    EffectsPipeline, FrequencySeparationConfig, GeometryPipeline, GrainConfig, HslBand, HslMixer,
+    LiquifyPipeline, OutputOptions, RECIPE_SCHEMA_VERSION, Recipe, RetouchPipeline, SharpenConfig,
+    SkinToneAdjust, ToneCurve, VignetteConfig,
 };
