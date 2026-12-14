@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "note": "Warm chestnut on dark hair, with mild strand definition.",
+  "retouch": {
+    "gray_hair_removal": { "strength": 0.86, "threshold": 0.42 },
+    "hair_recolor": { "color_srgb": [128, 74, 50], "strength": 0.73 },
+    "hair_shine": 0.24,
+    "hair_texture": 0.18
+  }
+}

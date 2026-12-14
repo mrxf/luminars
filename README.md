@@ -66,3 +66,5 @@ cargo run -p luminars-cli -- mcp
 - [Recipe v1, CLI & MCP Protocol Specification](docs/api/mcp-and-recipe.md)
 - [Iteration History & Roadmap](docs/iterations/README.md)
 - [Changelog](CHANGELOG.md)
+
+- [Hair retouching, recipes and model setup](docs/api/hair-retouch.md)

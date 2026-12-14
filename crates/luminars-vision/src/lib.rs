@@ -2,6 +2,9 @@ pub mod analyzer;
 pub mod bisenet;
 pub mod color_match;
 pub mod facemesh;
+mod hair;
+#[cfg(any(feature = "onnx", test))]
+mod matting;
 pub mod mask_ops;
 pub mod onnx;
 pub mod traits;

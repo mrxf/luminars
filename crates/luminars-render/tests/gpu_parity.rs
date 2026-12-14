@@ -81,7 +81,10 @@ fn make_synthetic_scene(w: u32, h: u32) -> (LinearImage, VisionAnalysis, Lut3D) 
         ],
     };
 
+    let mut hair = MaskBuffer::filled(w, h, 0.).unwrap();
+    hair.data[..(w * (h / 6)) as usize].fill(1.);
     let analysis = VisionAnalysis {
+        hair_mask: Some(hair),
         backend_name: "synthetic-parity".into(),
         skin_mask: skin,
         eye_mask: Some(eye),
@@ -189,6 +192,10 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     recipe.retouch.auto_blemish_removal.strength = 0.8;
     recipe.retouch.eye_brighten = 0.45;
     recipe.retouch.teeth_whiten = 0.50;
+    recipe.retouch.gray_hair_removal.strength = 0.75;
+    recipe.retouch.hair_recolor.strength = 0.6;
+    recipe.retouch.hair_texture = 0.2;
+    recipe.retouch.hair_shine = 0.3;
 
     // Semantic Liquify
     recipe.liquify.jawline_slim = 0.35;

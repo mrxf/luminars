@@ -79,6 +79,7 @@ impl VisionProvider for HeuristicVisionProvider {
 
         Ok(VisionAnalysis {
             backend_name: self.name().to_string(),
+            hair_mask: crate::hair::estimate_dark_hair(proxy, &skin_mask),
             skin_mask,
             eye_mask: None,
             teeth_mask: None,
@@ -306,7 +307,16 @@ pub fn build_inspection_report(
         ));
     }
 
+    let hair_coverage_ratio = analysis.hair_mask.as_ref().map(|mask| {
+        round4((mask.data.iter().map(|&p| p as f64).sum::<f64>()
+            / mask.data.len().max(1) as f64) as f32)
+    });
+    if hair_coverage_ratio.is_some() && analysis.backend_name.starts_with("heuristic") {
+        diagnostics.push("Dark hair estimated from skin and crown position. Check edges in a preview or install the SegFormer face parser.".into());
+    }
+
     ImageInspection {
+        hair_coverage_ratio,
         source_path: source_path.to_string(),
         width: full_width,
         height: full_height,

@@ -9,7 +9,7 @@ use luminars_core::{ImageInspection, LinearImage, LuminarsError, Result};
 use luminars_vision::VisionAnalysis;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -47,6 +47,8 @@ pub struct CachedAsset {
     pub full_height: u32,
     pub preview_image: Arc<LinearImage>,
     pub analysis: Arc<VisionAnalysis>,
+    /// Optional matte at the cached preview dimensions. Never cache a full export matte.
+    pub hair_preview: OnceLock<Arc<VisionAnalysis>>,
     pub inspection: ImageInspection,
 }
 

@@ -131,12 +131,12 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "inspect_image",
-            "description": "Analyze a portrait or photo in linear/Lab color space. Returns dimensions, highlight/shadow clipping ratios, global & skin-region CIE Lab telemetry, blemish candidate counts, and actionable retouching hints. Also warms the engine's proxy & semantic mask cache.",
+            "description": "Analyze a portrait or photo in linear/Lab color space. Returns dimensions, highlight/shadow clipping ratios, global & skin-region CIE Lab telemetry, hair_coverage_ratio, blemish candidate counts, and actionable retouching hints. Also warms the engine's proxy & semantic mask cache.",
             "inputSchema": serde_json::to_value(schema_for!(InspectArgs)).unwrap()
         },
         {
             "name": "apply_recipe",
-            "description": "Render a declarative Luminars Recipe JSON onto an image. Use preview_mode=true and side_by_side_compare=true for aligned visual review. Check portrait_quality warnings, dark-feature lift and local contrast before export. No metrics means insufficient evidence, not a pass.",
+            "description": "Render a declarative Luminars Recipe JSON onto an image. Use preview_mode=true and side_by_side_compare=true for aligned visual review. For hair edits, check hair_coverage_ratio first and review the hairline. Check portrait_quality warnings, dark-feature lift and local contrast before export. No metrics means insufficient evidence, not a pass.",
             "inputSchema": serde_json::to_value(schema_for!(ApplyRequest)).unwrap()
         },
         {
@@ -161,7 +161,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_models",
-            "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local BiSeNet/FaceMesh/AdaLUT model availability & SHA256 status.",
+            "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local SegFormer-B2/ViTMatte-B/BiSeNet/FaceMesh/AdaLUT model availability & SHA256 status.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])

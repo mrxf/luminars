@@ -1633,7 +1633,10 @@ impl RenderBackend for WgpuBackend {
             || img.height > input.options.max_tile_size;
 
         let mut frame = if needs_tiling {
-            let halo = radii.required_halo(input.recipe);
+            let mut halo = radii.required_halo(input.recipe);
+            if input.recipe.retouch.hair_active() {
+                halo += crate::hair::halo(img.short_edge()) as u32;
+            }
             let tiles = plan_tiles(img.width, img.height, input.options.max_tile_size, halo);
             let mut dst = LinearImage::new(img.width, img.height)?;
 
@@ -1684,17 +1687,19 @@ impl RenderBackend for WgpuBackend {
                     None
                 };
 
-                let processed = self.render_patch_gpu(
-                    &patch,
-                    input.recipe,
-                    skin_tile.as_ref(),
-                    blemish_tile.as_ref(),
-                    eye_tile.as_ref(),
-                    teeth_tile.as_ref(),
-                    input.lut,
-                    &baked_curve,
-                    radii,
-                )?;
+                let processed = crate::hair::process_patch(input, &patch, tile.src_x, tile.src_y, |src| {
+                    self.render_patch_gpu(
+                        src,
+                        input.recipe,
+                        skin_tile.as_ref(),
+                        blemish_tile.as_ref(),
+                        eye_tile.as_ref(),
+                        teeth_tile.as_ref(),
+                        input.lut,
+                        &baked_curve,
+                        radii,
+                    )
+                })?;
 
                 for dy in 0..tile.dst_h {
                     let src_row = (tile.pad_top + dy) as usize * processed.width as usize;
@@ -1732,17 +1737,19 @@ impl RenderBackend for WgpuBackend {
                 None
             };
 
-            self.render_patch_gpu(
-                img,
-                input.recipe,
-                skin_coarse.as_ref(),
-                blemish_mask.as_ref(),
-                eye_coarse.as_ref(),
-                teeth_coarse.as_ref(),
-                input.lut,
-                &baked_curve,
-                radii,
-            )?
+            crate::hair::process_patch(input, img, 0, 0, |src| {
+                self.render_patch_gpu(
+                    src,
+                    input.recipe,
+                    skin_coarse.as_ref(),
+                    blemish_mask.as_ref(),
+                    eye_coarse.as_ref(),
+                    teeth_coarse.as_ref(),
+                    input.lut,
+                    &baked_curve,
+                    radii,
+                )
+            })?
         };
 
         if !input.recipe.liquify.is_noop()

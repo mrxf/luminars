@@ -9,3 +9,6 @@ Cargo.lock
 .DS_Store
 .idea/
 .vscode/
+
+# Locally installed ONNX weights
+/.luminars/models/
