@@ -45,8 +45,11 @@ impl VisionProvider for HeuristicVisionProvider {
             let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
             let l_ok = smoothstep(15.0, 28.0, lab[0]) * (1.0 - smoothstep(88.0, 96.0, lab[0]));
             let warm_ok = smoothstep(2.0, 8.0, lab[1]) * smoothstep(2.0, 9.0, lab[2]);
+            // Exclude lip / lipstick locus where redness a* dominates yellowness b*
+            let lip_redness = smoothstep(13.5, 22.0, lab[1]) * smoothstep(0.0, 6.0, lab[1] - lab[2]);
+            let not_lip = 1.0 - lip_redness;
 
-            let prob = (ycbcr_prob * l_ok * warm_ok).clamp(0.0, 1.0);
+            let prob = (ycbcr_prob * l_ok * warm_ok * not_lip).clamp(0.0, 1.0);
             raw_skin.push(prob);
         }
 

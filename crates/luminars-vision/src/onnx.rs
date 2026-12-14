@@ -61,6 +61,7 @@ pub struct ModelSpec {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTask {
+    FaceDetection,
     FaceParsing,
     FaceLandmarks,
     BlemishInpainting,
@@ -120,7 +121,7 @@ impl ModelRegistry {
         }
     }
 
-    /// Recommended MVP model catalog (~45MB total).
+    /// Recommended MVP model catalog (~54MB total).
     pub fn recommended_catalog() -> Vec<ModelSpec> {
         vec![
             ModelSpec {
@@ -151,6 +152,16 @@ impl ModelRegistry {
                 sha256: None,
                 contract_note:
                     "Optional future inpainting model: Input RGB + binary mask [1,1,512,512]"
+                        .into(),
+            },
+            ModelSpec {
+                id: "blazeface-short-range".into(),
+                task: ModelTask::FaceDetection,
+                filename: "face_detection_short_range.onnx".into(),
+                input_size: (128, 128),
+                sha256: None,
+                contract_note:
+                    "Input: [1,3,128,128] letterboxed RGB in [-1,1]; Output: regressors [1,896,16] + logits [1,896,1]"
                         .into(),
             },
         ]
@@ -305,11 +316,12 @@ pub mod runtime {
     use super::*;
     use crate::analyzer::{HeuristicVisionProvider, detect_blemish_candidates};
     use crate::bisenet::{TensorLayout, postprocess_bisenet, preprocess_bisenet};
+    use crate::blazeface::{BlazeFaceDetection, postprocess_blazeface, preprocess_blazeface};
     use crate::facemesh::{
         FaceMeshNorm, FaceRoiCrop, postprocess_facemesh, preprocess_facemesh,
     };
     use crate::traits::VisionAnalysis;
-    use luminars_core::{FaceSummary, LinearImage};
+    use luminars_core::{FaceSummary, LinearImage, MaskBuffer, NormalizedRect};
     use ort::environment::Environment;
     use ort::ep::{self, ExecutionProviderDispatch};
     use ort::session::Session;
@@ -343,18 +355,29 @@ pub mod runtime {
         input: InputShapeSpec,
     }
 
-    /// Production ONNX Runtime vision provider chaining BiSeNet face parsing and
-    /// 2-stage MediaPipe FaceMesh 468-landmark detection.
+    /// Production ONNX Runtime vision provider chaining Stage 0 BlazeFace face detection,
+    /// Stage 1 BiSeNet 19-class face parsing (full-frame or per-face ROI), and
+    /// Stage 2 MediaPipe FaceMesh 468-landmark detection.
     pub struct OnnxVisionProvider {
+        detector: Option<LoadedModel>,
         bisenet: Option<LoadedModel>,
         facemesh: Option<LoadedModel>,
         fallback: HeuristicVisionProvider,
     }
 
     impl OnnxVisionProvider {
-        /// Load any available BiSeNet / FaceMesh models from `registry`.
-        /// Returns `Ok(None)` if neither model file exists on disk.
+        /// Load any available BlazeFace / BiSeNet / FaceMesh models from `registry`.
+        /// Returns `Ok(None)` if no model file exists on disk.
         pub fn try_from_registry(registry: &ModelRegistry) -> Result<Option<Self>> {
+            let detector = match registry.find_task(ModelTask::FaceDetection) {
+                Some(spec) if registry.is_available(spec) => {
+                    let path = registry.resolve_path(spec);
+                    verify_model_sha256(&path, spec.sha256.as_deref())?;
+                    Some(load_session(&path, spec.input_size, TensorLayout::Nchw, registry.provider)?)
+                }
+                _ => None,
+            };
+
             let bisenet = match registry.find_task(ModelTask::FaceParsing) {
                 Some(spec) if registry.is_available(spec) => {
                     let path = registry.resolve_path(spec);
@@ -373,11 +396,12 @@ pub mod runtime {
                 _ => None,
             };
 
-            if bisenet.is_none() && facemesh.is_none() {
+            if detector.is_none() && bisenet.is_none() && facemesh.is_none() {
                 return Ok(None);
             }
 
             Ok(Some(Self {
+                detector,
                 bisenet,
                 facemesh,
                 fallback: HeuristicVisionProvider,
@@ -405,10 +429,58 @@ pub mod runtime {
                 ));
             }
             Ok(Self {
+                detector: None,
                 bisenet,
                 facemesh,
                 fallback: HeuristicVisionProvider,
             })
+        }
+
+        fn run_blazeface(
+            model: &LoadedModel,
+            proxy: &LinearImage,
+        ) -> Result<Vec<BlazeFaceDetection>> {
+            let (buf, lb) = preprocess_blazeface(proxy, model.input.layout);
+            let shape = match model.input.layout {
+                TensorLayout::Nchw => [
+                    1usize,
+                    3,
+                    model.input.height as usize,
+                    model.input.width as usize,
+                ],
+                TensorLayout::Nhwc => [
+                    1usize,
+                    model.input.height as usize,
+                    model.input.width as usize,
+                    3,
+                ],
+            };
+            let input_val = TensorRef::from_array_view((shape, buf.as_slice()))
+                .map_err(|e| LuminarsError::Vision(format!("BlazeFace tensor creation failed: {e}")))?;
+
+            let mut session = model
+                .session
+                .lock()
+                .map_err(|_| LuminarsError::Vision("BlazeFace session mutex poisoned".into()))?;
+            let outputs = session
+                .run(ort::inputs![input_val])
+                .map_err(|e| LuminarsError::Vision(format!("BlazeFace inference failed: {e}")))?;
+
+            let mut regressors: Option<Vec<f32>> = None;
+            let mut logits: Option<Vec<f32>> = None;
+            for (_name, value) in outputs.iter() {
+                if let Ok((_shape, slice)) = value.try_extract_tensor::<f32>() {
+                    if slice.len() >= 896 * 16 && regressors.is_none() {
+                        regressors = Some(slice.to_vec());
+                    } else if slice.len() >= 896 && slice.len() < 896 * 16 && logits.is_none() {
+                        logits = Some(slice.to_vec());
+                    }
+                }
+            }
+            match (regressors, logits) {
+                (Some(reg), Some(log)) => Ok(postprocess_blazeface(&reg, &log, lb, 0.5, 0.3)),
+                _ => Ok(Vec::new()),
+            }
         }
 
         fn run_bisenet(
@@ -527,27 +599,74 @@ pub mod runtime {
 
     impl VisionProvider for OnnxVisionProvider {
         fn name(&self) -> &'static str {
-            match (&self.bisenet, &self.facemesh) {
-                (Some(_), Some(_)) => "onnx-bisenet+facemesh",
-                (Some(_), None) => "onnx-bisenet",
-                (None, Some(_)) => "onnx-facemesh",
-                (None, None) => "onnx-empty",
+            match (&self.detector, &self.bisenet, &self.facemesh) {
+                (Some(_), Some(_), Some(_)) => "onnx-blazeface+bisenet+facemesh",
+                (None, Some(_), Some(_)) => "onnx-bisenet+facemesh",
+                (Some(_), Some(_), None) => "onnx-blazeface+bisenet",
+                (Some(_), None, Some(_)) => "onnx-blazeface+facemesh",
+                (None, Some(_), None) => "onnx-bisenet",
+                (None, None, Some(_)) => "onnx-facemesh",
+                (Some(_), None, None) => "onnx-blazeface",
+                (None, None, None) => "onnx-empty",
             }
         }
 
         fn analyze_proxy(&self, proxy: &LinearImage) -> Result<VisionAnalysis> {
-            // Stage 1: Semantic face parsing via BiSeNet (or heuristic skin fallback)
+            // Stage 0: BlazeFace short-range multi-face & small-face detection
+            let detected_boxes = match &self.detector {
+                Some(det) => Self::run_blazeface(det, proxy)?,
+                None => Vec::new(),
+            };
+
+            // Determine whether to run per-face ROI BiSeNet (multi-person or full-body small face)
+            let use_roi_bisenet = !detected_boxes.is_empty()
+                && (detected_boxes.len() > 1
+                    || detected_boxes[0].bbox.width * detected_boxes[0].bbox.height < 0.14);
+
+            // Stage 1: Semantic face parsing via BiSeNet (ROI-composited or full-frame)
             let (skin_mask, eye_mask, teeth_mask, lip_mask, hair_mask, coarse_face_bbox) =
                 if let Some(bisenet) = &self.bisenet {
-                    let parsed = Self::run_bisenet(bisenet, proxy)?;
-                    (
-                        parsed.skin_mask,
-                        Some(parsed.eye_mask),
-                        Some(parsed.teeth_mask),
-                        Some(parsed.lip_mask),
-                        Some(parsed.hair_mask),
-                        parsed.face_bbox,
-                    )
+                    if use_roi_bisenet {
+                        // Seed body skin from heuristic provider so arms/legs on full-body shots remain covered
+                        let mut full_skin = self.fallback.analyze_proxy(proxy)?.skin_mask;
+                        let mut full_eye = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
+                        let mut full_teeth = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
+                        let mut full_lip = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
+                        let mut full_hair = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
+
+                        for det in &detected_boxes {
+                            let (rx, ry, rw, rh) =
+                                expanded_face_roi_px(det.bbox, proxy.width, proxy.height, 2.4);
+                            if rw < 16 || rh < 16 {
+                                continue;
+                            }
+                            let crop = proxy.extract_region(rx as i32, ry as i32, rw, rh)?;
+                            let parsed = Self::run_bisenet(bisenet, &crop)?;
+                            paste_mask_into(&mut full_skin, &parsed.skin_mask, rx, ry, true);
+                            paste_mask_into(&mut full_eye, &parsed.eye_mask, rx, ry, false);
+                            paste_mask_into(&mut full_teeth, &parsed.teeth_mask, rx, ry, false);
+                            paste_mask_into(&mut full_lip, &parsed.lip_mask, rx, ry, false);
+                            paste_mask_into(&mut full_hair, &parsed.hair_mask, rx, ry, false);
+                        }
+                        (
+                            full_skin,
+                            Some(full_eye),
+                            Some(full_teeth),
+                            Some(full_lip),
+                            Some(full_hair),
+                            Some(detected_boxes[0].bbox),
+                        )
+                    } else {
+                        let parsed = Self::run_bisenet(bisenet, proxy)?;
+                        (
+                            parsed.skin_mask,
+                            Some(parsed.eye_mask),
+                            Some(parsed.teeth_mask),
+                            Some(parsed.lip_mask),
+                            Some(parsed.hair_mask),
+                            parsed.face_bbox,
+                        )
+                    }
                 } else {
                     let heur = self.fallback.analyze_proxy(proxy)?;
                     (
@@ -556,30 +675,59 @@ pub mod runtime {
                         heur.teeth_mask,
                         heur.lip_mask,
                         heur.hair_mask,
-                        None,
+                        detected_boxes.first().map(|d| d.bbox),
                     )
                 };
 
-            // Stage 2: 2-stage ROI-cropped FaceMesh 468-pt landmarks
+            // Stage 2: Per-face ROI-cropped FaceMesh 468-pt landmarks
+            let target_boxes: Vec<(NormalizedRect, f32)> = if !detected_boxes.is_empty() {
+                detected_boxes
+                    .iter()
+                    .map(|d| (d.bbox, d.confidence))
+                    .collect()
+            } else if let Some(bbox) = coarse_face_bbox {
+                vec![(bbox, 0.9)]
+            } else {
+                Vec::new()
+            };
+
             let mut faces = Vec::new();
             if let Some(facemesh) = &self.facemesh {
-                let roi = match coarse_face_bbox {
-                    Some(bbox) => FaceRoiCrop::from_face_bbox(bbox, proxy.width, proxy.height),
-                    None => FaceRoiCrop::full_frame(),
-                };
-                if let Some(face) = Self::run_facemesh(facemesh, proxy, roi)? {
-                    faces.push(face);
+                if target_boxes.is_empty() {
+                    if let Some(face) =
+                        Self::run_facemesh(facemesh, proxy, FaceRoiCrop::full_frame())?
+                    {
+                        faces.push(face);
+                    }
+                } else {
+                    for (idx, (bbox, det_conf)) in target_boxes.iter().enumerate() {
+                        let roi = FaceRoiCrop::from_face_bbox(*bbox, proxy.width, proxy.height);
+                        if let Some(mut face) = Self::run_facemesh(facemesh, proxy, roi)? {
+                            face.index = idx;
+                            faces.push(face);
+                        } else {
+                            faces.push(FaceSummary {
+                                index: idx,
+                                confidence: *det_conf,
+                                bbox: *bbox,
+                                area_ratio: bbox.width * bbox.height,
+                                pose_deg: None,
+                                anchors: Vec::new(),
+                            });
+                        }
+                    }
                 }
-            } else if let Some(bbox) = coarse_face_bbox {
-                // Even without FaceMesh, BiSeNet yields an accurate face bounding box
-                faces.push(FaceSummary {
-                    index: 0,
-                    confidence: 0.9,
-                    bbox,
-                    area_ratio: bbox.width * bbox.height,
-                    pose_deg: None,
-                    anchors: Vec::new(),
-                });
+            } else {
+                for (idx, (bbox, det_conf)) in target_boxes.iter().enumerate() {
+                    faces.push(FaceSummary {
+                        index: idx,
+                        confidence: *det_conf,
+                        bbox: *bbox,
+                        area_ratio: bbox.width * bbox.height,
+                        pose_deg: None,
+                        anchors: Vec::new(),
+                    });
+                }
             }
 
             // Stage 3: Isolated blemish detection strictly inside the semantic skin mask
@@ -596,6 +744,61 @@ pub mod runtime {
                 blemish_count,
                 faces,
             })
+        }
+    }
+
+    fn expanded_face_roi_px(
+        bbox: NormalizedRect,
+        img_w: u32,
+        img_h: u32,
+        scale: f32,
+    ) -> (u32, u32, u32, u32) {
+        let cx = (bbox.x + bbox.width * 0.5) * img_w as f32;
+        let cy = (bbox.y + bbox.height * 0.5) * img_h as f32;
+        let side = (bbox.width * img_w as f32)
+            .max(bbox.height * img_h as f32)
+            * scale;
+        let half = side * 0.5;
+        let x0 = (cx - half).floor().clamp(0.0, (img_w - 1) as f32) as u32;
+        let y0 = (cy - half).floor().clamp(0.0, (img_h - 1) as f32) as u32;
+        let x1 = (cx + half).ceil().clamp((x0 + 1) as f32, img_w as f32) as u32;
+        let y1 = (cy + half).ceil().clamp((y0 + 1) as f32, img_h as f32) as u32;
+        (x0, y0, x1 - x0, y1 - y0)
+    }
+
+    fn paste_mask_into(
+        dst: &mut MaskBuffer,
+        src: &MaskBuffer,
+        offset_x: u32,
+        offset_y: u32,
+        replace_inside: bool,
+    ) {
+        let dw = dst.width as usize;
+        let dh = dst.height as usize;
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+        for y in 0..sh {
+            let dy = offset_y as usize + y;
+            if dy >= dh {
+                continue;
+            }
+            for x in 0..sw {
+                let dx = offset_x as usize + x;
+                if dx >= dw {
+                    continue;
+                }
+                let val = src.data[y * sw + x];
+                let d_idx = dy * dw + dx;
+                if replace_inside {
+                    // Smoothly blend inside ROI (1.0 in core, feathered at 12% border)
+                    let fx = (x as f32 / sw.max(1) as f32).min(1.0 - x as f32 / sw.max(1) as f32);
+                    let fy = (y as f32 / sh.max(1) as f32).min(1.0 - y as f32 / sh.max(1) as f32);
+                    let edge = (fx.min(fy) / 0.12).clamp(0.0, 1.0);
+                    dst.data[d_idx] = dst.data[d_idx] * (1.0 - edge) + val * edge;
+                } else {
+                    dst.data[d_idx] = dst.data[d_idx].max(val);
+                }
+            }
         }
     }
 
@@ -741,7 +944,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("luminars_reg_{}", std::process::id()));
         let reg = ModelRegistry::with_dir(&tmp, ExecutionProvider::Cpu);
         let report = reg.inspect_status("heuristic-lab-ycbcr-v1");
-        assert_eq!(report.models.len(), 3);
+        assert_eq!(report.models.len(), 4);
         assert!(report.models.iter().all(|m| !m.exists));
     }
 }
