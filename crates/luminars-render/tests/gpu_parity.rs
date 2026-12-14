@@ -1,0 +1,196 @@
+//! Pixel-level regression test suite verifying `WgpuBackend` vs `CpuBackend` parity (`Δ < 1e-3`)
+//! across EVERY stage of the Luminars rendering pipeline:
+//! - Linear color grading (exposure, white balance, shadows/highlights, contrast, vibrance, skin HSL)
+//! - Adobe `.cube` 3D LUT trilinear interpolation
+//! - GPU Guided Filter mask refinement & 2-level Frequency Separation + blemish attenuation
+//! - Semantic eye brightening & teeth whitening
+//! - FaceMesh anchor-driven inverse-warp liquify (jawline, cheekbone, eye, nose)
+//! - Halo-aware tiled execution (`max_tile_size = 64`)
+
+#![cfg(feature = "gpu")]
+
+use luminars_core::{
+    FaceSummary, LinearImage, Lut3D, MaskBuffer, NamedAnchor, NormalizedPoint, NormalizedRect,
+    Recipe,
+};
+use luminars_render::gpu::WgpuBackend;
+use luminars_render::{CpuBackend, RenderBackend, RenderInput, RenderOptions};
+use luminars_vision::VisionAnalysis;
+
+fn make_synthetic_scene(w: u32, h: u32) -> (LinearImage, VisionAnalysis, Lut3D) {
+    let mut img = LinearImage::new(w, h).unwrap();
+    let mut skin = MaskBuffer::filled(w, h, 0.0).unwrap();
+    let mut blemish = MaskBuffer::filled(w, h, 0.0).unwrap();
+    let mut eye = MaskBuffer::filled(w, h, 0.0).unwrap();
+    let mut teeth = MaskBuffer::filled(w, h, 0.0).unwrap();
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let dx = fx - 0.5;
+            let dy = fy - 0.5;
+            let r = (dx * dx + dy * dy).sqrt();
+
+            if r < 0.30 {
+                // Textured portrait skin with gentle frequency variation
+                let tex = 0.02 * ((x as f32 * 0.7).sin() * (y as f32 * 0.7).cos());
+                img.pixels[idx] = [0.38 + tex, 0.22 + tex * 0.7, 0.14 + tex * 0.5, 1.0];
+                skin.data[idx] = 1.0;
+
+                if (fx - 0.42).hypot(fy - 0.44) < 0.05 || (fx - 0.58).hypot(fy - 0.44) < 0.05 {
+                    img.pixels[idx] = [0.50, 0.48, 0.46, 1.0];
+                    eye.data[idx] = 1.0;
+                    skin.data[idx] = 0.0;
+                } else if (fx - 0.50).abs() < 0.07 && (fy - 0.62).abs() < 0.03 {
+                    img.pixels[idx] = [0.55, 0.50, 0.32, 1.0];
+                    teeth.data[idx] = 1.0;
+                    skin.data[idx] = 0.0;
+                } else if (fx - 0.46).hypot(fy - 0.55) < 0.03 {
+                    img.pixels[idx] = [0.18, 0.09, 0.07, 1.0];
+                    blemish.data[idx] = 0.9;
+                }
+            } else {
+                // Background gradient
+                img.pixels[idx] = [0.05 + 0.15 * fx, 0.08 + 0.12 * fy, 0.14, 1.0];
+            }
+        }
+    }
+
+    let face = FaceSummary {
+        index: 0,
+        confidence: 0.98,
+        bbox: NormalizedRect {
+            x: 0.20,
+            y: 0.20,
+            width: 0.60,
+            height: 0.60,
+        },
+        area_ratio: 0.36,
+        pose_deg: Some([0.0, 0.0, 0.0]),
+        anchors: vec![
+            NamedAnchor { name: "jaw_left".into(), position: NormalizedPoint { x: 0.28, y: 0.66 } },
+            NamedAnchor { name: "jaw_right".into(), position: NormalizedPoint { x: 0.72, y: 0.66 } },
+            NamedAnchor { name: "cheek_left".into(), position: NormalizedPoint { x: 0.25, y: 0.52 } },
+            NamedAnchor { name: "cheek_right".into(), position: NormalizedPoint { x: 0.75, y: 0.52 } },
+            NamedAnchor { name: "left_eye_center".into(), position: NormalizedPoint { x: 0.42, y: 0.44 } },
+            NamedAnchor { name: "right_eye_center".into(), position: NormalizedPoint { x: 0.58, y: 0.44 } },
+            NamedAnchor { name: "nose_left_wing".into(), position: NormalizedPoint { x: 0.45, y: 0.55 } },
+            NamedAnchor { name: "nose_right_wing".into(), position: NormalizedPoint { x: 0.55, y: 0.55 } },
+        ],
+    };
+
+    let analysis = VisionAnalysis {
+        backend_name: "synthetic-parity".into(),
+        skin_mask: skin,
+        eye_mask: Some(eye),
+        teeth_mask: Some(teeth),
+        blemish_mask: Some(blemish),
+        blemish_count: 1,
+        faces: vec![face],
+    };
+
+    // Subtle warm filmic 2x2x2 3D LUT
+    let cube = r#"
+TITLE "Warm Film 2x2x2"
+LUT_3D_SIZE 2
+0.02 0.01 0.03
+0.98 0.03 0.02
+0.02 0.96 0.04
+0.99 0.97 0.05
+0.03 0.02 0.95
+0.97 0.04 0.94
+0.04 0.95 0.96
+0.98 0.98 0.97
+"#;
+    let lut = Lut3D::parse_cube(cube).unwrap();
+
+    (img, analysis, lut)
+}
+
+fn max_and_mean_diff(a: &LinearImage, b: &LinearImage) -> (f32, f32) {
+    assert_eq!(a.width, b.width);
+    assert_eq!(a.height, b.height);
+    let mut max_d = 0.0f32;
+    let mut sum_d = 0.0f64;
+    let mut count = 0usize;
+    for (pa, pb) in a.pixels.iter().zip(b.pixels.iter()) {
+        for c in 0..4 {
+            let d = (pa[c] - pb[c]).abs();
+            if d > max_d {
+                max_d = d;
+            }
+            sum_d += d as f64;
+            count += 1;
+        }
+    }
+    (max_d, (sum_d / count as f64) as f32)
+}
+
+#[test]
+fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
+    let gpu = WgpuBackend::try_new()
+        .expect("wgpu adapter (hardware or Lavapipe) required for GPU parity test");
+    let cpu = CpuBackend;
+
+    let (img, analysis, lut) = make_synthetic_scene(96, 96);
+
+    let mut recipe = Recipe::default();
+    recipe.color.exposure = 0.45;
+    recipe.color.temp_offset = -220.0;
+    recipe.color.tint = 0.08;
+    recipe.color.contrast = 0.15;
+    recipe.color.highlights = -0.20;
+    recipe.color.shadows = 0.25;
+    recipe.color.vibrance = 0.22;
+    recipe.color.saturation = 0.06;
+    recipe.color.skin_tone.hue_shift = -4.0;
+    recipe.color.skin_tone.saturation = -0.08;
+    recipe.color.skin_tone.luminance = 0.14;
+    recipe.color.lut_strength = 0.65;
+    recipe.retouch.frequency_separation.skin_evenness = 0.55;
+    recipe.retouch.frequency_separation.texture_preserve = 0.82;
+    recipe.retouch.auto_blemish_removal.enabled = true;
+    recipe.retouch.auto_blemish_removal.threshold = 0.4;
+    recipe.retouch.auto_blemish_removal.strength = 0.8;
+    recipe.retouch.eye_brighten = 0.45;
+    recipe.retouch.teeth_whiten = 0.50;
+    recipe.liquify.jawline_slim = 0.35;
+    recipe.liquify.cheekbone_reduce = 0.20;
+    recipe.liquify.eye_enlarge = 0.18;
+    recipe.liquify.nose_slim = 0.25;
+
+    // 1. Non-tiled full pipeline parity
+    let input = RenderInput {
+        image: &img,
+        recipe: &recipe,
+        analysis: Some(&analysis),
+        lut: Some(&lut),
+        options: RenderOptions { max_tile_size: 2048 },
+    };
+    let cpu_out = cpu.render(&input).unwrap();
+    let gpu_out = gpu.render(&input).unwrap();
+
+    let (max_d, mean_d) = max_and_mean_diff(&cpu_out, &gpu_out);
+    assert!(
+        max_d < 1e-3 && mean_d < 1e-4,
+        "full-pipeline GPU/CPU mismatch on adapter {}: max_d={max_d:.6}, mean_d={mean_d:.6}",
+        gpu.adapter_name()
+    );
+
+    // 2. Halo-tiled GPU execution parity (force 64px tiles on 96x96 image)
+    let tiled_input = RenderInput {
+        image: &img,
+        recipe: &recipe,
+        analysis: Some(&analysis),
+        lut: Some(&lut),
+        options: RenderOptions { max_tile_size: 64 },
+    };
+    let gpu_tiled = gpu.render(&tiled_input).unwrap();
+    let (tile_max_d, tile_mean_d) = max_and_mean_diff(&gpu_out, &gpu_tiled);
+    assert!(
+        tile_max_d < 1e-3 && tile_mean_d < 1e-4,
+        "tiled GPU output diverged from single-pass GPU: max_d={tile_max_d:.6}, mean_d={tile_mean_d:.6}"
+    );
+}

@@ -32,11 +32,14 @@ impl RenderBackend for CpuBackend {
             .round() as u32)
             .clamp(2, 64);
 
+        let mask_gf_radius = ((full_short_edge as f32 * 0.015).round() as usize).clamp(2, 64);
+        let fine_gf_radius = ((full_short_edge as f32 * 0.008).round() as usize).clamp(2, 64);
+
         let needs_tiling = img.width > input.options.max_tile_size
             || img.height > input.options.max_tile_size;
 
         let graded_and_retouched = if needs_tiling {
-            let halo = (fs_radius * 2).max(16);
+            let halo = (fs_radius * 4 + mask_gf_radius as u32 * 2).max(24);
             let tiles = plan_tiles(img.width, img.height, input.options.max_tile_size, halo);
             let mut dst = LinearImage::new(img.width, img.height)?;
 
@@ -49,6 +52,7 @@ impl RenderBackend for CpuBackend {
                     &patch,
                     tile.src_x,
                     tile.src_y,
+                    Some((mask_gf_radius, 2e-3)),
                 )?;
                 let blemish_patch = extract_upsampled_mask_for_tile(
                     input.analysis.and_then(|a| a.blemish_mask.as_ref()),
@@ -57,6 +61,7 @@ impl RenderBackend for CpuBackend {
                     &patch,
                     tile.src_x,
                     tile.src_y,
+                    None,
                 )?;
                 let eye_patch = if input.recipe.retouch.eye_brighten > 1e-4 {
                     extract_upsampled_mask_for_tile(
@@ -66,6 +71,7 @@ impl RenderBackend for CpuBackend {
                         &patch,
                         tile.src_x,
                         tile.src_y,
+                        Some((fine_gf_radius, 1e-3)),
                     )?
                 } else {
                     None
@@ -78,6 +84,7 @@ impl RenderBackend for CpuBackend {
                         &patch,
                         tile.src_x,
                         tile.src_y,
+                        Some((fine_gf_radius, 1e-3)),
                     )?
                 } else {
                     None
@@ -169,6 +176,7 @@ fn extract_upsampled_mask_for_tile(
     patch: &LinearImage,
     src_x: i32,
     src_y: i32,
+    gf_params: Option<(usize, f32)>,
 ) -> Result<Option<MaskBuffer>> {
     let Some(mask) = coarse else {
         return Ok(None);
@@ -188,9 +196,13 @@ fn extract_upsampled_mask_for_tile(
         height: patch.height,
         data,
     };
-    let guidance = patch.to_luma_mask();
-    let refined = guided_filter(&guidance, &upsampled, 8, 2e-3)?;
-    Ok(Some(refined))
+    if let Some((radius, eps)) = gf_params {
+        let guidance = patch.to_luma_mask();
+        let refined = guided_filter(&guidance, &upsampled, radius, eps)?;
+        Ok(Some(refined))
+    } else {
+        Ok(Some(upsampled))
+    }
 }
 
 /// Core pixel pipeline operating on a single image or tile patch.
