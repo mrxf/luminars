@@ -134,6 +134,10 @@ pub struct PortraitEditRequest {
     /// Optional override for `portrait.protect_features`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protect_features: Option<bool>,
+    /// Optional optimistic concurrency token (`"initial"` or `"rev_0001"`).
+    /// When set on `apply_portrait_edit`, fails with `revision_conflict` if the session moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
     /// Render against cached proxy image (~1200px) when true, or full resolution when false.
     #[serde(default = "default_true")]
     pub preview_mode: bool,
@@ -362,6 +366,15 @@ impl LuminarsEngine {
         let started = Instant::now();
         let (asset, cache_hit) = self.get_or_analyze_asset(&req.input_path, req.preview_max_edge)?;
         let (current_recipe, current_revision_id) = self.history.current_state(&req.input_path);
+
+        if commit_revision
+            && let Some(ref expected) = req.expected_revision
+            && expected != &current_revision_id
+        {
+            return Err(luminars_core::LuminarsError::InvalidRecipe(format!(
+                "revision_conflict: expected revision '{expected}', but current revision is '{current_revision_id}'"
+            )));
+        }
 
         let mut candidate = req.recipe.clone().unwrap_or_else(|| current_recipe.clone());
         if let Some(pf) = req.protect_features {

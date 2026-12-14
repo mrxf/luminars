@@ -35,6 +35,9 @@ pub struct Recipe {
     /// Subject-level portrait overrides & feature protection (multi-person retouching).
     #[serde(default)]
     pub portrait: PortraitPipeline,
+    /// Non-destructive overlay/generated layers composited in order with mask & opacity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayerSpec>,
     /// Framing & transform: crop, horizon straightening, 90-degree rotation, and flips.
     pub geometry: GeometryPipeline,
     /// Post-crop optical/film effects: vignette and deterministic film grain.
@@ -54,6 +57,7 @@ impl Default for Recipe {
             liquify: LiquifyPipeline::default(),
             makeup: MakeupPipeline::default(),
             portrait: PortraitPipeline::default(),
+            layers: Vec::new(),
             geometry: GeometryPipeline::default(),
             effects: EffectsPipeline::default(),
             output: OutputOptions::default(),
@@ -215,6 +219,24 @@ impl Recipe {
             if let Some(ref mk) = subj.makeup {
                 validate_makeup(&format!("{prefix}.makeup"), mk, &check)?;
             }
+        }
+
+        // ---- Non-Destructive Layers ----
+        let mut seen_layers = std::collections::HashSet::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let prefix = format!("layers[{i}]");
+            if layer.id.trim().is_empty() {
+                return Err(LuminarsError::InvalidRecipe(format!(
+                    "{prefix}.id must not be empty"
+                )));
+            }
+            if !seen_layers.insert(layer.id.as_str()) {
+                return Err(LuminarsError::InvalidRecipe(format!(
+                    "duplicate layer id '{}'",
+                    layer.id
+                )));
+            }
+            check(&format!("{prefix}.opacity"), layer.opacity, 0.0, 1.0)?;
         }
 
         // ---- Geometry Pipeline ----
@@ -544,6 +566,99 @@ pub struct RetouchPipeline {
     pub teeth_whiten: f32,
     /// Lip texture refinement (vertical lip-wrinkle smoothing & subtle moisture sheen).
     pub lip_retouch: LipRetouchConfig,
+    /// Neutral-gray Dodge & Burn 3D facial light sculpting (contour, under-eye bags, nasolabial folds).
+    pub light_sculpt: LightSculptConfig,
+}
+
+/// Neutral-gray Dodge & Burn facial light sculpting controls (compiled into a first-class [`LightField`]).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct LightSculptConfig {
+    pub enabled: bool,
+    /// 3D facial Dodge & Burn contour strength (`[0.0, 1.0]`; lifts T-zone/cheekbones, contours jawline).
+    pub dodge_burn_strength: f32,
+    /// Targeted under-eye bag / dark-trough lift (`[0.0, 1.0]`, eye-mask protected).
+    pub eye_bag_reduce: f32,
+    /// Targeted nasolabial fold shadow softening (`[0.0, 1.0]`, skin-mask gated).
+    pub nasolabial_soften: f32,
+}
+
+impl Default for LightSculptConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dodge_burn_strength: 0.0,
+            eye_bag_reduce: 0.0,
+            nasolabial_soften: 0.0,
+        }
+    }
+}
+
+impl LightSculptConfig {
+    pub fn is_noop(&self) -> bool {
+        !self.enabled
+            || (self.dodge_burn_strength < 1e-4
+                && self.eye_bag_reduce < 1e-4
+                && self.nasolabial_soften < 1e-4)
+    }
+}
+
+/// Kind of non-destructive layer attached to a [`Recipe`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    #[default]
+    Retouch,
+    Makeup,
+    LightField,
+    Generated,
+    Background,
+}
+
+/// Blend mode for non-destructive layers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerBlendMode {
+    #[default]
+    Normal,
+    SoftLight,
+    Multiply,
+    Screen,
+}
+
+/// Content-addressed non-destructive layer specification for generated or cached overlays.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct LayerSpec {
+    pub id: String,
+    pub kind: LayerKind,
+    pub visible: bool,
+    pub opacity: f32,
+    pub blend: LayerBlendMode,
+    /// Content-addressed artifact/asset reference (e.g. `"sha256:..."` or `"content_id"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    /// Optional subject binding (`face_0`, etc.).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+    /// Optional provenance note (model/provider/seed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+}
+
+impl Default for LayerSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: LayerKind::Retouch,
+            visible: true,
+            opacity: 1.0,
+            blend: LayerBlendMode::Normal,
+            source_ref: None,
+            subject_id: None,
+            provenance: None,
+        }
+    }
 }
 
 /// Perceptual CIE Lab skin-tone unification controls.
@@ -920,6 +1035,10 @@ impl SubjectPortraitRecipe {
         r.teeth_whiten = (r.teeth_whiten * s).clamp(0.0, 1.0);
         r.lip_retouch.wrinkle_smooth = (r.lip_retouch.wrinkle_smooth * s).clamp(0.0, 1.0);
         r.lip_retouch.moisture_boost = (r.lip_retouch.moisture_boost * s).clamp(0.0, 1.0);
+        r.light_sculpt.dodge_burn_strength =
+            (r.light_sculpt.dodge_burn_strength * s).clamp(0.0, 1.0);
+        r.light_sculpt.eye_bag_reduce = (r.light_sculpt.eye_bag_reduce * s).clamp(0.0, 1.0);
+        r.light_sculpt.nasolabial_soften = (r.light_sculpt.nasolabial_soften * s).clamp(0.0, 1.0);
         Some(r)
     }
 
@@ -1027,6 +1146,24 @@ where
     check(
         &format!("{prefix}.lip_retouch.moisture_boost"),
         r.lip_retouch.moisture_boost,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.light_sculpt.dodge_burn_strength"),
+        r.light_sculpt.dodge_burn_strength,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.light_sculpt.eye_bag_reduce"),
+        r.light_sculpt.eye_bag_reduce,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.light_sculpt.nasolabial_soften"),
+        r.light_sculpt.nasolabial_soften,
         0.0,
         1.0,
     )?;

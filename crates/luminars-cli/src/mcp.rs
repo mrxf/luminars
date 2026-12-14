@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -107,21 +108,36 @@ async fn write_response(
     stdout.flush().await
 }
 
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    if let Some(requested) = params.get("protocolVersion").and_then(|v| v.as_str()) {
+        for &supported in SUPPORTED_PROTOCOL_VERSIONS {
+            if supported == requested {
+                return supported;
+            }
+        }
+    }
+    DEFAULT_PROTOCOL_VERSION
+}
+
 fn handle_request(engine: &LuminarsEngine, id: Value, method: &str, params: Value) -> JsonRpcResponse {
     match method {
-        "initialize" => ok_resp(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "luminars",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        ),
+        "initialize" => {
+            let negotiated = negotiate_protocol_version(&params);
+            ok_resp(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "luminars",
+                        "title": "Luminars Portrait Engine MCP",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+        }
         "ping" => ok_resp(id, json!({})),
         "tools/list" => ok_resp(id, json!({ "tools": tool_definitions() })),
         "tools/call" => handle_tool_call(engine, id, params),
@@ -294,20 +310,46 @@ fn handle_tool_call(engine: &LuminarsEngine, id: Value, params: Value) -> JsonRp
                     "type": "text",
                     "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
                 }],
+                "structuredContent": payload,
                 "isError": false
             }),
         ),
-        Err(msg) => ok_resp(
-            id,
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": msg
-                }],
-                "isError": true
-            }),
-        ),
+        Err(msg) => {
+            let structured_err = classify_tool_error(&msg);
+            ok_resp(
+                id,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&structured_err).unwrap_or(msg)
+                    }],
+                    "structuredContent": structured_err,
+                    "isError": true
+                }),
+            )
+        }
     }
+}
+
+fn classify_tool_error(msg: &str) -> Value {
+    let (code, retryable) = if msg.starts_with("Invalid arguments:") {
+        ("invalid_arguments", false)
+    } else if msg.contains("revision_conflict:") {
+        ("revision_conflict", true)
+    } else if msg.contains("unknown revision_id") {
+        ("revision_not_found", false)
+    } else if msg.contains("No such file") || msg.contains("not found") {
+        ("image_not_found", false)
+    } else if msg.contains("invalid recipe") || msg.contains("must be within") {
+        ("invalid_recipe", false)
+    } else {
+        ("internal_error", true)
+    };
+    json!({
+        "code": code,
+        "message": msg,
+        "retryable": retryable
+    })
 }
 
 fn ok_resp(id: Value, result: Value) -> JsonRpcResponse {
@@ -325,5 +367,34 @@ fn err_resp(id: Value, code: i32, message: String) -> JsonRpcResponse {
         id,
         result: None,
         error: Some(JsonRpcError { code, message }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_negotiates_protocol_version_and_classifies_errors() {
+        assert_eq!(
+            negotiate_protocol_version(&json!({ "protocolVersion": "2024-11-05" })),
+            "2024-11-05"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&json!({ "protocolVersion": "2025-06-18" })),
+            "2025-06-18"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&json!({ "protocolVersion": "2099-01-01" })),
+            DEFAULT_PROTOCOL_VERSION
+        );
+
+        let conflict = classify_tool_error("invalid recipe: revision_conflict: expected rev_0001");
+        assert_eq!(conflict["code"], "revision_conflict");
+        assert_eq!(conflict["retryable"], true);
+
+        let bad_args = classify_tool_error("Invalid arguments: missing field");
+        assert_eq!(bad_args["code"], "invalid_arguments");
+        assert_eq!(bad_args["retryable"], false);
     }
 }

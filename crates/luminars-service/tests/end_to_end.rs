@@ -140,6 +140,7 @@ fn end_to_end_portrait_inspect_preview_apply_and_rollback() {
                 makeup: None,
             }],
             protect_features: Some(true),
+            expected_revision: None,
             preview_mode: true,
             preview_max_edge: 1200,
             side_by_side_compare: false,
@@ -172,6 +173,7 @@ fn end_to_end_portrait_inspect_preview_apply_and_rollback() {
                 makeup: None,
             }],
             protect_features: None,
+            expected_revision: Some(INITIAL_REVISION_ID.to_string()),
             preview_mode: true,
             preview_max_edge: 1200,
             side_by_side_compare: false,
@@ -192,6 +194,7 @@ fn end_to_end_portrait_inspect_preview_apply_and_rollback() {
             recipe: Some(r2),
             subject_overrides: Vec::new(),
             protect_features: None,
+            expected_revision: Some("rev_0001".to_string()),
             preview_mode: true,
             preview_max_edge: 1200,
             side_by_side_compare: false,
@@ -200,6 +203,25 @@ fn end_to_end_portrait_inspect_preview_apply_and_rollback() {
     assert_eq!(apply2.revision_id, "rev_0002");
     assert_eq!(apply2.rollback.snapshot_id, "rev_0001");
     assert_eq!(engine.list_portrait_history(&src).len(), 2);
+
+    // 4b. Stale expected_revision must be rejected with revision_conflict
+    let stale_err = engine
+        .apply_portrait_edit(&PortraitEditRequest {
+            input_path: src.clone(),
+            output_path: tmp.join("p0_stale.jpg"),
+            recipe: None,
+            subject_overrides: Vec::new(),
+            protect_features: None,
+            expected_revision: Some("rev_0001".to_string()),
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: false,
+        })
+        .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("revision_conflict"),
+        "expected revision_conflict error, got: {stale_err}"
+    );
 
     // 5. Roll back rev_0002 -> rev_0001, then -> initial
     let rb1 = engine

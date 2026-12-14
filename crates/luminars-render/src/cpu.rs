@@ -19,6 +19,7 @@ use crate::backend::{RenderBackend, RenderInput};
 use crate::curve::{
     BakedToneCurve, HSL_BAND_ANCHORS, ResolvedGeometry, hash_to_signed_f32, pcg_hash,
 };
+use crate::light_field::LightField;
 use crate::makeup::{MakeupMasks, apply_makeup_2d};
 use crate::tiling::plan_tiles;
 use crate::warp::WarpField;
@@ -405,6 +406,79 @@ impl RenderBackend for CpuBackend {
                         &subj_masks,
                     )?;
                 }
+            }
+        }
+
+        // Stage 2c-light: Neutral-gray Dodge & Burn LightField (global + per-subject overrides)
+        if let Some(analysis) = input.analysis
+            && !analysis.faces.is_empty()
+        {
+            let has_global_light = !input.recipe.retouch.light_sculpt.is_noop();
+            let has_subj_light = input.recipe.portrait.subjects.iter().any(|s| {
+                s.enabled
+                    && s.effective_retouch()
+                        .is_some_and(|r| !r.light_sculpt.is_noop())
+            });
+            if has_global_light || has_subj_light {
+                let pa = PortraitAnalysis::from_vision_analysis("render", analysis);
+                let mut lf = LightField::new(frame.width, frame.height);
+                let global_eye_m = analysis
+                    .eye_mask
+                    .as_ref()
+                    .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                    .transpose()?;
+
+                for face in &analysis.faces {
+                    let sid = face.stable_subject_id();
+                    if let Some(subj) = input.recipe.portrait.subject(&sid)
+                        && let Some(sr) = subj.effective_retouch()
+                        && !sr.light_sculpt.is_noop()
+                    {
+                        let prot = if input.recipe.portrait.protect_features {
+                            subj.feature_protect
+                        } else {
+                            0.0
+                        };
+                        let s_skin = pa
+                            .masks
+                            .effective_skin_mask(Some(&sid), prot)
+                            .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                            .transpose()?;
+                        let s_eye = pa
+                            .masks
+                            .for_subject(&sid, MaskKind::Eyes)
+                            .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                            .transpose()?;
+                        lf.accumulate_face_sculpt(
+                            &frame,
+                            face,
+                            &sr.light_sculpt,
+                            s_skin.as_ref(),
+                            s_eye.as_ref().or(global_eye_m.as_ref()),
+                        );
+                    } else if has_global_light {
+                        let s_skin = pa
+                            .masks
+                            .effective_skin_mask(
+                                Some(&sid),
+                                if input.recipe.portrait.protect_features {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                            )
+                            .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                            .transpose()?;
+                        lf.accumulate_face_sculpt(
+                            &frame,
+                            face,
+                            &input.recipe.retouch.light_sculpt,
+                            s_skin.as_ref(),
+                            global_eye_m.as_ref(),
+                        );
+                    }
+                }
+                frame = lf.apply_to_image(&frame)?;
             }
         }
 
