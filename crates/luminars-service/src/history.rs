@@ -211,6 +211,9 @@ pub fn compute_recipe_diff(before: &Recipe, after: &Recipe) -> (Vec<String>, Vec
     if before.liquify != after.liquify {
         paths.push("liquify".to_string());
     }
+    if before.makeup != after.makeup {
+        paths.push("makeup".to_string());
+    }
     if before.geometry != after.geometry {
         paths.push("geometry".to_string());
     }

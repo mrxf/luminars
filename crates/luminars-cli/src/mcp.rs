@@ -191,6 +191,12 @@ fn tool_definitions() -> Value {
             "description": "List all committed portrait edit revision snapshots for an image in chronological order.",
             "inputSchema": serde_json::to_value(schema_for!(InspectArgs)).unwrap(),
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "list_content_assets",
+            "description": "List licensed, SHA-256 versioned 2D makeup and portrait content assets (lipstick, blush, eyeshadow) that can be referenced by content_id in a Recipe.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }
     ])
 }
@@ -274,6 +280,9 @@ fn handle_tool_call(engine: &LuminarsEngine, id: Value, params: Value) -> JsonRp
                 serde_json::to_value(engine.list_portrait_history(&a.image_path))
                     .map_err(|e| e.to_string())
             }),
+        "list_content_assets" => {
+            serde_json::to_value(engine.content_catalog()).map_err(|e| e.to_string())
+        }
         other => return err_resp(id, -32602, format!("Unknown tool: {other}")),
     };
 

@@ -19,7 +19,9 @@ use crate::backend::{RenderBackend, RenderInput};
 use crate::curve::{
     BakedToneCurve, HSL_BAND_ANCHORS, ResolvedGeometry, hash_to_signed_f32, pcg_hash,
 };
+use crate::makeup::{MakeupMasks, apply_makeup_2d};
 use crate::tiling::plan_tiles;
+use crate::warp::WarpField;
 use luminars_core::color::{
     hsl_to_rgb, lab_to_linear_rgb, linear_luma, linear_rgb_to_lab, linear_to_srgb, rgb_to_hsl,
     srgb_to_linear, white_balance_gains,
@@ -406,7 +408,95 @@ impl RenderBackend for CpuBackend {
             }
         }
 
-        // Stage 3: Unified inverse-warp geometric liquify (global + per-subject overrides)
+        // Stage 2d: 2D Portrait Makeup (global + per-subject overrides)
+        if let Some(analysis) = input.analysis {
+            if !input.recipe.makeup.is_noop() {
+                let skin_m = protected_global_skin
+                    .as_ref()
+                    .map(|m| guided_filter_upsample(m, &frame, 0.015, 2e-3))
+                    .transpose()?;
+                let eye_m = analysis
+                    .eye_mask
+                    .as_ref()
+                    .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                    .transpose()?;
+                let teeth_m = analysis
+                    .teeth_mask
+                    .as_ref()
+                    .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                    .transpose()?;
+                let lip_m = analysis
+                    .lip_mask
+                    .as_ref()
+                    .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                    .transpose()?;
+                let face_refs: Vec<&FaceSummary> = analysis.faces.iter().collect();
+                frame = apply_makeup_2d(
+                    &frame,
+                    &input.recipe.makeup,
+                    &MakeupMasks {
+                        skin: skin_m.as_ref(),
+                        eye: eye_m.as_ref(),
+                        teeth: teeth_m.as_ref(),
+                        lip: lip_m.as_ref(),
+                    },
+                    &face_refs,
+                )?;
+            }
+
+            if input.recipe.portrait.has_subject_overrides() && !analysis.faces.is_empty() {
+                let pa = PortraitAnalysis::from_vision_analysis("render", analysis);
+                for subj in &input.recipe.portrait.subjects {
+                    let Some(subj_makeup) = subj.effective_makeup() else {
+                        continue;
+                    };
+                    if subj_makeup.is_noop() {
+                        continue;
+                    }
+                    let Some(sa) = pa.subject(&subj.subject_id) else {
+                        continue;
+                    };
+                    let prot_strength = if input.recipe.portrait.protect_features {
+                        subj.feature_protect
+                    } else {
+                        0.0
+                    };
+                    let skin_m = pa
+                        .masks
+                        .effective_skin_mask(Some(&subj.subject_id), prot_strength)
+                        .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                        .transpose()?;
+                    let eye_m = pa
+                        .masks
+                        .for_subject(&subj.subject_id, MaskKind::Eyes)
+                        .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                        .transpose()?;
+                    let teeth_m = pa
+                        .masks
+                        .for_subject(&subj.subject_id, MaskKind::Teeth)
+                        .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                        .transpose()?;
+                    let lip_m = pa
+                        .masks
+                        .for_subject(&subj.subject_id, MaskKind::Lips)
+                        .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                        .transpose()?;
+                    frame = apply_makeup_2d(
+                        &frame,
+                        &subj_makeup,
+                        &MakeupMasks {
+                            skin: skin_m.as_ref(),
+                            eye: eye_m.as_ref(),
+                            teeth: teeth_m.as_ref(),
+                            lip: lip_m.as_ref(),
+                        },
+                        &[&sa.face],
+                    )?;
+                }
+            }
+        }
+
+        // Stage 3: Unified WarpField inverse-warp geometric liquify (global + per-subject overrides)
         if let Some(analysis) = input.analysis
             && !analysis.faces.is_empty()
         {
@@ -433,7 +523,11 @@ impl RenderBackend for CpuBackend {
                 }
             }
             if !per_face_liquify.is_empty() {
-                frame = apply_liquify_per_face(&frame, &per_face_liquify)?;
+                let mut wf = WarpField::new(frame.width, frame.height);
+                for (face, liq) in &per_face_liquify {
+                    wf.accumulate_face_liquify(face, liq);
+                }
+                frame = wf.apply_to_image(&frame)?;
             }
         }
 
@@ -1458,142 +1552,6 @@ fn apply_localized_feature_retouch_params(
     LinearImage::from_pixels(src.width, src.height, pixels)
 }
 
-#[inline]
-fn find_anchor(face: &FaceSummary, name: &str, fallback: [f32; 2]) -> [f32; 2] {
-    face.anchors
-        .iter()
-        .find(|a| a.name == name)
-        .map(|a| [a.position.x, a.position.y])
-        .unwrap_or(fallback)
-}
-
-/// Stage 3: Smooth inverse-warp liquify driven by canonical FaceMesh anchors,
-/// supporting independent per-face [`LiquifyPipeline`] settings in a single resampling pass.
-fn apply_liquify_per_face(
-    src: &LinearImage,
-    per_face: &[(&FaceSummary, LiquifyPipeline)],
-) -> Result<LinearImage> {
-    if per_face.is_empty() {
-        return Ok(src.clone());
-    }
-
-    struct FaceWarpAnchors {
-        fw: f32,
-        fh: f32,
-        jaw_left: [f32; 2],
-        jaw_right: [f32; 2],
-        cheek_left: [f32; 2],
-        cheek_right: [f32; 2],
-        eye_left: [f32; 2],
-        eye_right: [f32; 2],
-        nose_left: [f32; 2],
-        nose_right: [f32; 2],
-        liquify: LiquifyPipeline,
-    }
-
-    let prepared: Vec<FaceWarpAnchors> = per_face
-        .iter()
-        .map(|(face, liq)| {
-            let cx = face.bbox.x + face.bbox.width * 0.5;
-            let fw = face.bbox.width.max(1e-4);
-            let fh = face.bbox.height.max(1e-4);
-            let y0 = face.bbox.y;
-
-            FaceWarpAnchors {
-                fw,
-                fh,
-                jaw_left: find_anchor(face, "jaw_left", [cx - fw * 0.42, y0 + fh * 0.72]),
-                jaw_right: find_anchor(face, "jaw_right", [cx + fw * 0.42, y0 + fh * 0.72]),
-                cheek_left: find_anchor(face, "cheek_left", [cx - fw * 0.46, y0 + fh * 0.50]),
-                cheek_right: find_anchor(face, "cheek_right", [cx + fw * 0.46, y0 + fh * 0.50]),
-                eye_left: find_anchor(face, "left_eye_center", [cx - fw * 0.20, y0 + fh * 0.38]),
-                eye_right: find_anchor(face, "right_eye_center", [cx + fw * 0.20, y0 + fh * 0.38]),
-                nose_left: find_anchor(face, "nose_left_wing", [cx - fw * 0.11, y0 + fh * 0.58]),
-                nose_right: find_anchor(face, "nose_right_wing", [cx + fw * 0.11, y0 + fh * 0.58]),
-                liquify: liq.clone(),
-            }
-        })
-        .collect();
-
-    let w = src.width as f32;
-    let h = src.height as f32;
-
-    let pixels: Vec<[f32; 4]> = (0..src.height)
-        .into_par_iter()
-        .flat_map_iter(|y| {
-            let faces_ref = &prepared;
-            (0..src.width).map(move |x| {
-                let u = (x as f32 + 0.5) / w;
-                let v = (y as f32 + 0.5) / h;
-                let mut du = 0.0f32;
-                let mut dv = 0.0f32;
-
-                for face in faces_ref {
-                    let fw = face.fw;
-                    let fh = face.fh;
-                    let liquify = &face.liquify;
-
-                    if liquify.jawline_slim.abs() > 1e-4 {
-                        let rad_x = fw * 0.32;
-                        let rad_y = fh * 0.26;
-                        for (side, anchor) in [(-1.0f32, face.jaw_left), (1.0f32, face.jaw_right)] {
-                            let dx = (u - anchor[0]) / rad_x;
-                            let dy = (v - anchor[1]) / rad_y;
-                            let falloff = (-0.5 * (dx * dx + dy * dy)).exp();
-                            du += side * liquify.jawline_slim * fw * 0.055 * falloff;
-                        }
-                    }
-
-                    if liquify.cheekbone_reduce.abs() > 1e-4 {
-                        let rad_x = fw * 0.28;
-                        let rad_y = fh * 0.22;
-                        for (side, anchor) in [(-1.0f32, face.cheek_left), (1.0f32, face.cheek_right)]
-                        {
-                            let dx = (u - anchor[0]) / rad_x;
-                            let dy = (v - anchor[1]) / rad_y;
-                            let falloff = (-0.5 * (dx * dx + dy * dy)).exp();
-                            du += side * liquify.cheekbone_reduce * fw * 0.045 * falloff;
-                        }
-                    }
-
-                    if liquify.eye_enlarge.abs() > 1e-4 {
-                        let rad = fw * 0.15;
-                        for anchor in [face.eye_left, face.eye_right] {
-                            let dx = u - anchor[0];
-                            let dy = v - anchor[1];
-                            let r2 = (dx * dx + dy * dy) / (rad * rad);
-                            if r2 < 3.0 {
-                                let falloff = (-0.5 * r2).exp();
-                                let s = liquify.eye_enlarge * 0.14 * falloff;
-                                du -= dx * s;
-                                dv -= dy * s;
-                            }
-                        }
-                    }
-
-                    if liquify.nose_slim.abs() > 1e-4 {
-                        let rad_x = fw * 0.11;
-                        let rad_y = fh * 0.12;
-                        for (side, anchor) in [(-1.0f32, face.nose_left), (1.0f32, face.nose_right)]
-                        {
-                            let dx = (u - anchor[0]) / rad_x;
-                            let dy = (v - anchor[1]) / rad_y;
-                            let falloff = (-0.5 * (dx * dx + dy * dy)).exp();
-                            du += side * liquify.nose_slim * fw * 0.032 * falloff;
-                        }
-                    }
-                }
-
-                let src_x = (u + du) * w - 0.5;
-                let src_y = (v + dv) * h - 0.5;
-                src.sample_bicubic(src_x, src_y)
-            })
-        })
-        .collect();
-
-    LinearImage::from_pixels(src.width, src.height, pixels)
-}
-
 /// Stage 4: Geometry & Framing (rotate90, flip, straighten w/ inscribed auto-crop, crop).
 pub fn apply_geometry(src: &LinearImage, geom: &GeometryPipeline) -> Result<LinearImage> {
     let rg = ResolvedGeometry::from_recipe(src.width, src.height, geom);
@@ -2067,6 +2025,7 @@ mod tests {
                 jawline_slim: 0.7,
                 ..Default::default()
             }),
+            makeup: None,
         });
 
         let out = CpuBackend

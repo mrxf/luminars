@@ -29,6 +29,9 @@ pub struct Recipe {
     pub retouch: RetouchPipeline,
     /// Semantic facial geometry warping (applied via smooth inverse displacement field).
     pub liquify: LiquifyPipeline,
+    /// 2D procedural & content-driven portrait makeup (lipstick, blush, eyeshadow).
+    #[serde(default)]
+    pub makeup: MakeupPipeline,
     /// Subject-level portrait overrides & feature protection (multi-person retouching).
     #[serde(default)]
     pub portrait: PortraitPipeline,
@@ -49,6 +52,7 @@ impl Default for Recipe {
             detail: DetailPipeline::default(),
             retouch: RetouchPipeline::default(),
             liquify: LiquifyPipeline::default(),
+            makeup: MakeupPipeline::default(),
             portrait: PortraitPipeline::default(),
             geometry: GeometryPipeline::default(),
             effects: EffectsPipeline::default(),
@@ -182,6 +186,9 @@ impl Recipe {
         // ---- Liquify Pipeline ----
         validate_liquify("liquify", &self.liquify, &check)?;
 
+        // ---- Makeup Pipeline ----
+        validate_makeup("makeup", &self.makeup, &check)?;
+
         // ---- Portrait (Subject-Level) Pipeline ----
         let mut seen_subjects = std::collections::HashSet::new();
         for (i, subj) in self.portrait.subjects.iter().enumerate() {
@@ -204,6 +211,9 @@ impl Recipe {
             }
             if let Some(ref liq) = subj.liquify {
                 validate_liquify(&format!("{prefix}.liquify"), liq, &check)?;
+            }
+            if let Some(ref mk) = subj.makeup {
+                validate_makeup(&format!("{prefix}.makeup"), mk, &check)?;
             }
         }
 
@@ -643,7 +653,7 @@ impl Default for FrequencySeparationConfig {
 }
 
 /// Semantic facial liquify controls (mapped to smooth inverse displacement fields).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct LiquifyPipeline {
     /// Target face index (`None` applies to all detected faces).
@@ -657,6 +667,24 @@ pub struct LiquifyPipeline {
     pub eye_enlarge: f32,
     /// Subtle nasal bridge slimming (`[-0.5, +1.0]`).
     pub nose_slim: f32,
+    /// Subtle mouth-corner smile lift (`[-0.5, +1.0]`).
+    pub smile_lift: f32,
+    /// Background protection damping outside face envelope (`[0.0, 1.0]`, default `0.7`).
+    pub background_protect: f32,
+}
+
+impl Default for LiquifyPipeline {
+    fn default() -> Self {
+        Self {
+            target_face_index: None,
+            jawline_slim: 0.0,
+            cheekbone_reduce: 0.0,
+            eye_enlarge: 0.0,
+            nose_slim: 0.0,
+            smile_lift: 0.0,
+            background_protect: 0.7,
+        }
+    }
 }
 
 impl LiquifyPipeline {
@@ -665,6 +693,7 @@ impl LiquifyPipeline {
             && self.cheekbone_reduce.abs() < 1e-4
             && self.eye_enlarge.abs() < 1e-4
             && self.nose_slim.abs() < 1e-4
+            && self.smile_lift.abs() < 1e-4
     }
 
     /// Return a scaled copy of this liquify configuration clamped to valid parameter ranges.
@@ -675,7 +704,120 @@ impl LiquifyPipeline {
             cheekbone_reduce: (self.cheekbone_reduce * scale).clamp(-1.0, 1.0),
             eye_enlarge: (self.eye_enlarge * scale).clamp(-0.5, 1.0),
             nose_slim: (self.nose_slim * scale).clamp(-0.5, 1.0),
+            smile_lift: (self.smile_lift * scale).clamp(-0.5, 1.0),
+            background_protect: self.background_protect,
         }
+    }
+}
+
+/// Lipstick surface finish controlling specular sheen vs velvet softness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LipFinish {
+    Matte,
+    #[default]
+    Satin,
+    Creamy,
+    Glossy,
+}
+
+/// 2D lipstick overlay controls (teeth-protected, content-ID addressable).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct LipstickConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+    /// Target lipstick color in sRGB `[0.0, 1.0]`.
+    pub color_srgb: [f32; 3],
+    pub finish: LipFinish,
+    /// Blend opacity (`[0.0, 1.0]`).
+    pub opacity: f32,
+}
+
+impl Default for LipstickConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            content_id: None,
+            color_srgb: [0.74, 0.24, 0.30],
+            finish: LipFinish::Satin,
+            opacity: 0.0,
+        }
+    }
+}
+
+/// 2D cheek blush controls (anchored to cheek landmarks, intersected with protected skin mask).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct BlushConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+    pub color_srgb: [f32; 3],
+    /// Blend opacity (`[0.0, 1.0]`).
+    pub opacity: f32,
+    /// Relative Gaussian spread radius (`[0.3, 1.5]`, default `1.0`).
+    pub spread: f32,
+}
+
+impl Default for BlushConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            content_id: None,
+            color_srgb: [0.88, 0.48, 0.42],
+            opacity: 0.0,
+            spread: 1.0,
+        }
+    }
+}
+
+/// 2D upper-eyelid eyeshadow controls (sclera/iris protected via eye mask subtraction).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct EyeshadowConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+    pub color_srgb: [f32; 3],
+    /// Blend opacity (`[0.0, 1.0]`).
+    pub opacity: f32,
+}
+
+impl Default for EyeshadowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            content_id: None,
+            color_srgb: [0.42, 0.29, 0.24],
+            opacity: 0.0,
+        }
+    }
+}
+
+/// 2D portrait makeup pipeline (lipstick, blush, eyeshadow).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct MakeupPipeline {
+    pub lipstick: LipstickConfig,
+    pub blush: BlushConfig,
+    pub eyeshadow: EyeshadowConfig,
+}
+
+impl MakeupPipeline {
+    pub fn is_noop(&self) -> bool {
+        (!self.lipstick.enabled || self.lipstick.opacity < 1e-4)
+            && (!self.blush.enabled || self.blush.opacity < 1e-4)
+            && (!self.eyeshadow.enabled || self.eyeshadow.opacity < 1e-4)
+    }
+
+    pub fn scaled(&self, scale: f32) -> Self {
+        let mut out = self.clone();
+        out.lipstick.opacity = (out.lipstick.opacity * scale).clamp(0.0, 1.0);
+        out.blush.opacity = (out.blush.opacity * scale).clamp(0.0, 1.0);
+        out.eyeshadow.opacity = (out.eyeshadow.opacity * scale).clamp(0.0, 1.0);
+        out
     }
 }
 
@@ -707,7 +849,7 @@ impl PortraitPipeline {
     pub fn has_subject_overrides(&self) -> bool {
         self.subjects
             .iter()
-            .any(|s| s.enabled && (s.retouch.is_some() || s.liquify.is_some()))
+            .any(|s| s.enabled && (s.retouch.is_some() || s.liquify.is_some() || s.makeup.is_some()))
     }
 
     pub fn subject(&self, subject_id: &str) -> Option<&SubjectPortraitRecipe> {
@@ -737,6 +879,9 @@ pub struct SubjectPortraitRecipe {
     /// Optional subject-specific facial liquify parameters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liquify: Option<LiquifyPipeline>,
+    /// Optional subject-specific 2D makeup parameters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub makeup: Option<MakeupPipeline>,
 }
 
 impl Default for SubjectPortraitRecipe {
@@ -748,6 +893,7 @@ impl Default for SubjectPortraitRecipe {
             feature_protect: 1.0,
             retouch: None,
             liquify: None,
+            makeup: None,
         }
     }
 }
@@ -783,6 +929,14 @@ impl SubjectPortraitRecipe {
             return None;
         }
         self.liquify.as_ref().map(|l| l.scaled(self.strength_scale))
+    }
+
+    /// Compute the effective makeup pipeline for this subject after applying `strength_scale`.
+    pub fn effective_makeup(&self) -> Option<MakeupPipeline> {
+        if !self.enabled {
+            return None;
+        }
+        self.makeup.as_ref().map(|m| m.scaled(self.strength_scale))
     }
 }
 
@@ -892,6 +1046,38 @@ where
     )?;
     check(&format!("{prefix}.eye_enlarge"), l.eye_enlarge, -0.5, 1.0)?;
     check(&format!("{prefix}.nose_slim"), l.nose_slim, -0.5, 1.0)?;
+    check(&format!("{prefix}.smile_lift"), l.smile_lift, -0.5, 1.0)?;
+    check(
+        &format!("{prefix}.background_protect"),
+        l.background_protect,
+        0.0,
+        1.0,
+    )?;
+    Ok(())
+}
+
+fn validate_makeup<F>(prefix: &str, m: &MakeupPipeline, check: &F) -> Result<()>
+where
+    F: Fn(&str, f32, f32, f32) -> Result<()>,
+{
+    check(&format!("{prefix}.lipstick.opacity"), m.lipstick.opacity, 0.0, 1.0)?;
+    for (i, &c) in m.lipstick.color_srgb.iter().enumerate() {
+        check(&format!("{prefix}.lipstick.color_srgb[{i}]"), c, 0.0, 1.0)?;
+    }
+    check(&format!("{prefix}.blush.opacity"), m.blush.opacity, 0.0, 1.0)?;
+    check(&format!("{prefix}.blush.spread"), m.blush.spread, 0.3, 1.5)?;
+    for (i, &c) in m.blush.color_srgb.iter().enumerate() {
+        check(&format!("{prefix}.blush.color_srgb[{i}]"), c, 0.0, 1.0)?;
+    }
+    check(
+        &format!("{prefix}.eyeshadow.opacity"),
+        m.eyeshadow.opacity,
+        0.0,
+        1.0,
+    )?;
+    for (i, &c) in m.eyeshadow.color_srgb.iter().enumerate() {
+        check(&format!("{prefix}.eyeshadow.color_srgb[{i}]"), c, 0.0, 1.0)?;
+    }
     Ok(())
 }
 
@@ -1062,6 +1248,7 @@ mod tests {
                 ..Default::default()
             }),
             liquify: None,
+            makeup: None,
         });
         recipe.validate().unwrap();
 

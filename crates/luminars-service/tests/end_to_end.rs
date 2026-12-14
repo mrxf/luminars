@@ -137,6 +137,7 @@ fn end_to_end_portrait_inspect_preview_apply_and_rollback() {
                     ..Default::default()
                 }),
                 liquify: None,
+                makeup: None,
             }],
             protect_features: Some(true),
             preview_mode: true,
@@ -168,6 +169,7 @@ fn end_to_end_portrait_inspect_preview_apply_and_rollback() {
                     ..Default::default()
                 }),
                 liquify: None,
+                makeup: None,
             }],
             protect_features: None,
             preview_mode: true,

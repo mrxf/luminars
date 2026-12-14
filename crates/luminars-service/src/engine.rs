@@ -3,8 +3,8 @@
 use crate::cache::{AssetCache, CachedAsset, FileFingerprint};
 use crate::history::{RevisionSummary, SessionHistory, compute_recipe_diff};
 use luminars_core::{
-    ImageDecoder, ImageEncoder, ImageInspection, Lut3D, OutputFormat, Recipe, Result,
-    StandardImageIo, SubjectPortraitRecipe,
+    ContentCatalog, ImageDecoder, ImageEncoder, ImageInspection, Lut3D, OutputFormat, Recipe,
+    Result, StandardImageIo, SubjectPortraitRecipe,
 };
 use luminars_render::{
     RenderBackend, RenderInput, RenderOptions, compose_before_after, create_best_backend,
@@ -201,6 +201,7 @@ pub struct LuminarsEngine {
     vision: Arc<dyn VisionProvider>,
     backend: Arc<dyn RenderBackend>,
     registry: ModelRegistry,
+    content_catalog: ContentCatalog,
     assets: AssetCache,
     history: SessionHistory,
     luts: RwLock<HashMap<PathBuf, Arc<Lut3D>>>,
@@ -224,6 +225,7 @@ impl LuminarsEngine {
             vision,
             backend: create_best_backend(),
             registry,
+            content_catalog: ContentCatalog::builtin_starter(),
             assets: AssetCache::new(16),
             history: SessionHistory::new(),
             luts: RwLock::new(HashMap::new()),
@@ -244,6 +246,7 @@ impl LuminarsEngine {
             vision,
             backend,
             registry: ModelRegistry::default_cache(),
+            content_catalog: ContentCatalog::builtin_starter(),
             assets: AssetCache::new(cache_capacity),
             history: SessionHistory::new(),
             luts: RwLock::new(HashMap::new()),
@@ -261,6 +264,11 @@ impl LuminarsEngine {
     /// Report ONNX runtime feature status, configured Execution Provider, and local model catalog.
     pub fn model_status(&self) -> ModelRegistryReport {
         self.registry.inspect_status(self.vision.name())
+    }
+
+    /// Return the verified, content-addressed 2D makeup & asset catalog.
+    pub fn content_catalog(&self) -> &ContentCatalog {
+        &self.content_catalog
     }
 
     /// Load or fetch cached proxy + semantic vision analysis for `path`.
@@ -369,6 +377,12 @@ impl LuminarsEngine {
         candidate.validate()?;
 
         let mut warnings = Vec::new();
+        warnings.extend(self.content_catalog.resolve_makeup(&mut candidate.makeup));
+        for subj in &mut candidate.portrait.subjects {
+            if let Some(ref mut mk) = subj.makeup {
+                warnings.extend(self.content_catalog.resolve_makeup(mk));
+            }
+        }
         for subj in &candidate.portrait.subjects {
             if asset.portrait.subject(&subj.subject_id).is_none() {
                 warnings.push(format!(
