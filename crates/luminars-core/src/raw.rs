@@ -56,13 +56,77 @@ pub fn decode_raw_linear(path: &Path) -> Result<LinearImage> {
     let decoder = rawler::get_decoder(&source).map_err(|e| {
         LuminarsError::RawDecode(format!("unsupported RAW format {}: {e}", path.display()))
     })?;
-    let raw_image = decoder
+    let mut raw_image = decoder
         .raw_image(&source, &RawDecodeParams::default(), false)
         .map_err(|e| {
             LuminarsError::RawDecode(format!("failed to decode RAW {}: {e}", path.display()))
         })?;
 
+    // Some Sony ARW / SubIFD RAWs leave `raw_image.orientation` as Normal/Unknown even when
+    // TIFF IFD0 carries EXIF Orientation (tag 0x0112, e.g. 6 = Rotate90, 8 = Rotate270).
+    if matches!(
+        raw_image.orientation,
+        rawler::Orientation::Normal | rawler::Orientation::Unknown
+    ) && let Some(ifd0_orient) = read_tiff_ifd0_orientation(path)
+    {
+        raw_image.orientation = ifd0_orient;
+    }
+
     develop_raw_image_linear(&raw_image)
+}
+
+/// Fast zero-allocation TIFF IFD0 EXIF Orientation (tag `0x0112`) reader for RAW files
+/// whose decoder only inspects SubIFD metadata.
+#[cfg(feature = "raw")]
+fn read_tiff_ifd0_orientation(path: &Path) -> Option<rawler::Orientation> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 65536];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.len() < 16 {
+        return None;
+    }
+    let le = match &buf[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    let ifd_off = read_u32(4)? as usize;
+    let count = read_u16(ifd_off)? as usize;
+    for i in 0..count {
+        let off = ifd_off + 2 + i * 12;
+        let tag = read_u16(off)?;
+        if tag == 0x0112 {
+            // Orientation is a SHORT (u16) stored in the first 2 bytes of the 4-byte value field.
+            let val = read_u16(off + 8)?;
+            let orient = rawler::Orientation::from_u16(val);
+            if !matches!(
+                orient,
+                rawler::Orientation::Normal | rawler::Orientation::Unknown
+            ) {
+                return Some(orient);
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// Develop an already-decoded `rawler::RawImage` into linear Rec.709 `f32` [`LinearImage`]
