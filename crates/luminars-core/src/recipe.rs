@@ -204,6 +204,11 @@ impl Recipe {
             0.002,
             0.05,
         )?;
+        check("retouch.gray_hair_removal.strength", r.gray_hair_removal.strength, 0.0, 1.0)?;
+        check("retouch.gray_hair_removal.threshold", r.gray_hair_removal.threshold, 0.0, 1.0)?;
+        check("retouch.hair_recolor.strength", r.hair_recolor.strength, 0.0, 1.0)?;
+        check("retouch.hair_shine", r.hair_shine, -1.0, 1.0)?;
+        check("retouch.hair_texture", r.hair_texture, -1.0, 1.0)?;
         check("retouch.eye_brighten", r.eye_brighten, 0.0, 1.0)?;
         check("retouch.teeth_whiten", r.teeth_whiten, 0.0, 1.0)?;
 
@@ -535,6 +540,53 @@ pub struct RetouchPipeline {
     pub eye_brighten: f32,
     /// Neutralize yellow cast and lift luminance inside teeth mask (`[0.0, 1.0]`).
     pub teeth_whiten: f32,
+    /// Restore isolated, low-chroma bright strands from neighboring hair.
+    pub gray_hair_removal: GrayHairRemoval,
+    /// Tint the hair body while retaining root shadows and specular highlights.
+    pub hair_recolor: HairRecolor,
+    /// Reduce or enhance broad hair highlights ([-1, 1]).
+    pub hair_shine: f32,
+    /// Soften or accentuate local strand contrast ([-1, 1]).
+    pub hair_texture: f32,
+}
+
+impl RetouchPipeline {
+    pub fn hair_active(&self) -> bool {
+        (self.gray_hair_removal.strength > 0.0 && self.gray_hair_removal.threshold < 1.0)
+            || self.hair_recolor.strength > 0.0
+            || self.hair_shine != 0.0
+            || self.hair_texture != 0.0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GrayHairRemoval {
+    /// Blending strength in [0, 1]. Zero disables strand repair.
+    pub strength: f32,
+    /// Minimum strand confidence in [0, 1]. Higher values are more selective.
+    pub threshold: f32,
+}
+
+impl Default for GrayHairRemoval {
+    fn default() -> Self {
+        Self { strength: 0.0, threshold: 0.42 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HairRecolor {
+    /// Dye swatch in 8-bit sRGB, e.g. [112, 65, 44] for chestnut.
+    pub color_srgb: [u8; 3],
+    /// Blending strength in [0, 1]. Zero disables dye.
+    pub strength: f32,
+}
+
+impl Default for HairRecolor {
+    fn default() -> Self {
+        Self { color_srgb: [112, 65, 44], strength: 0.0 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -726,6 +778,26 @@ impl Default for OutputOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hair_defaults_and_limits() {
+        let mut recipe: Recipe = serde_json::from_str(r#"{"retouch":{"eye_brighten":0.2}}"#).unwrap();
+        assert!(!recipe.retouch.hair_active());
+        recipe.retouch.hair_shine = -1.0;
+        recipe.retouch.hair_texture = 1.0;
+        recipe.validate().unwrap();
+        assert!(recipe.retouch.hair_active());
+        for field in ["hair_texture", "hair_shine"] {
+            let bad: Recipe = serde_json::from_value(serde_json::json!({"retouch":{(field):1.1}})).unwrap();
+            assert!(bad.validate().is_err());
+        }
+        recipe.retouch.gray_hair_removal.threshold = f32::NAN;
+        assert!(recipe.validate().is_err());
+        recipe.retouch.gray_hair_removal = GrayHairRemoval::default();
+        recipe.retouch.hair_recolor.strength = -0.1;
+        assert!(recipe.validate().is_err());
+        assert!(serde_json::from_str::<Recipe>(r#"{"retouch":{"hair_recolor":{"color_srgb":[256,0,0]}}}"#).is_err());
+    }
 
     #[test]
     fn default_recipe_validates_and_generates_schema() {

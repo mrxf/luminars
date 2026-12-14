@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "note": "Reduce individual gray strands, retain the original base color and sheen.",
+  "retouch": {
+    "gray_hair_removal": { "strength": 0.92, "threshold": 0.4 }
+  }
+}

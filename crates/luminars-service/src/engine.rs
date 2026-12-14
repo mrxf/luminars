@@ -174,7 +174,7 @@ impl LuminarsEngine {
     fn get_or_analyze_asset(&self, path: &Path, preview_max_edge: u32) -> Result<(Arc<CachedAsset>, bool)> {
         let fp = FileFingerprint::from_path(path)?;
         if let Some(hit) = self.assets.get(&fp)
-            && hit.preview_image.long_edge() <= preview_max_edge.max(DEFAULT_PREVIEW_LONG_EDGE)
+            && hit.preview_image.long_edge() >= preview_max_edge.max(256).min(hit.full_width.max(hit.full_height))
         {
             return Ok((hit, true));
         }
@@ -195,6 +195,7 @@ impl LuminarsEngine {
             full_width: full.width,
             full_height: full.height,
             preview_image: preview,
+            hair_preview: Default::default(),
             analysis,
             inspection,
         });
@@ -243,10 +244,29 @@ impl LuminarsEngine {
             Arc::new(self.decoder.decode_path(&req.input_path)?)
         };
 
+        let mut analysis = asset.analysis.clone();
+        if req.recipe.retouch.hair_active() {
+            if analysis.hair_mask.is_none() {
+                return Err(luminars_core::LuminarsError::Vision(
+                    "no reliable hair mask found; check inspect_image or install SegFormer-B2".into(),
+                ));
+            }
+            // Always refine on the original input, before any crop, warp or recolor.
+            let same_size = source_img.width == asset.preview_image.width
+                && source_img.height == asset.preview_image.height;
+            if same_size && let Some(cached) = asset.hair_preview.get() {
+                analysis = cached.clone();
+            } else if let Some(refined) = self.vision.refine_hair(&source_img, &analysis)? {
+                analysis = Arc::new(refined);
+                if same_size {
+                    let _ = asset.hair_preview.set(analysis.clone());
+                }
+            }
+        }
         let rendered = self.backend.render(&RenderInput {
             image: &source_img,
             recipe: &req.recipe,
-            analysis: Some(&asset.analysis),
+            analysis: Some(&analysis),
             lut: lut.as_deref(),
             options: RenderOptions::default(),
         })?;
@@ -279,7 +299,7 @@ impl LuminarsEngine {
             preview_mode: req.preview_mode,
             side_by_side_compare: req.side_by_side_compare,
             render_backend: self.backend.name().to_string(),
-            vision_backend: asset.analysis.backend_name.clone(),
+            vision_backend: analysis.backend_name.clone(),
             cache_hit,
             portrait_quality,
             elapsed_ms: started.elapsed().as_millis() as u64,

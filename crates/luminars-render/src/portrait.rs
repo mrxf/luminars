@@ -134,6 +134,7 @@ mod tests {
             }
         }
         let a = VisionAnalysis {
+            hair_mask: None,
             backend_name: "test".into(),
             skin_mask: MaskBuffer::filled(128, 96, 1.).unwrap(),
             eye_mask: None,

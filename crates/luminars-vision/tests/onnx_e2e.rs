@@ -244,3 +244,42 @@ fn real_ort_bisenet_and_facemesh_pipeline() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn segformer_takes_priority_and_vitmatte_preserves_known_classes() {
+    let dir = std::env::temp_dir().join(format!("luminars_hair_ort_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut logits = vec![-8.; 19 * 32 * 32];
+    for i in 0..1024 {
+        let class = if i < 512 { 17 } else { 1 };
+        logits[class * 1024 + i] = 8.;
+    }
+    let parser = build_constant_onnx_model(
+        "image",
+        &[1, 3, 32, 32],
+        &[("logits", &[1, 19, 32, 32], &logits)],
+    );
+    std::fs::write(dir.join("segformer_b2.onnx"), parser).unwrap();
+    std::fs::write(dir.join("bisenet_face_parsing_512.onnx"), b"unused").unwrap();
+    let matte = build_constant_onnx_model(
+        "pixel_values",
+        &[1, 4, 32, 32],
+        &[("alphas", &[1, 1, 32, 32], &[0.37; 1024])],
+    );
+    std::fs::write(dir.join("vitmatte_b_512.onnx"), matte).unwrap();
+    let reg = ModelRegistry::with_dir(&dir, ExecutionProvider::Cpu);
+    let provider = create_best_vision_provider(&reg);
+    assert_eq!(provider.name(), "onnx-segformer-b2");
+    let proxy = LinearImage::new(32, 32).unwrap();
+    let analysis = provider.analyze_proxy(&proxy).unwrap();
+    assert!(analysis.hair_mask.as_ref().unwrap().data[0] > 0.99);
+    let source = LinearImage::new(64, 64).unwrap();
+    let refined = provider.refine_hair(&source, &analysis).unwrap().unwrap();
+    assert_eq!(refined.backend_name, "onnx-segformer-b2+vitmatte-b");
+    let mask = refined.hair_mask.unwrap();
+    assert_eq!(mask.width, 64);
+    assert_eq!(mask.data[0], 1.);
+    assert!((mask.data[32 * 64 + 27] - 0.37).abs() < 1e-5);
+    assert_eq!(mask.data[63 * 64], 0.);
+    std::fs::remove_dir_all(dir).unwrap();
+}

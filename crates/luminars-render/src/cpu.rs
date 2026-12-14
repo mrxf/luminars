@@ -106,7 +106,10 @@ impl RenderBackend for CpuBackend {
             || img.height > input.options.max_tile_size;
 
         let mut frame = if needs_tiling {
-            let halo = radii.required_halo(input.recipe);
+            let mut halo = radii.required_halo(input.recipe);
+            if input.recipe.retouch.hair_active() {
+                halo += crate::hair::halo(img.short_edge()) as u32;
+            }
             let tiles = plan_tiles(img.width, img.height, input.options.max_tile_size, halo);
             let mut dst = LinearImage::new(img.width, img.height)?;
 
@@ -164,8 +167,10 @@ impl RenderBackend for CpuBackend {
                     teeth: teeth_patch.as_ref(),
                 };
 
-                let processed =
-                    render_patch(&patch, input.recipe, &masks, input.lut, &baked_curve, radii)?;
+                let processed = crate::hair::process_patch(
+                    input, &patch, tile.src_x, tile.src_y,
+                    |src| render_patch(src, input.recipe, &masks, input.lut, &baked_curve, radii),
+                )?;
 
                 for dy in 0..tile.dst_h {
                     let src_row = (tile.pad_top + dy) as usize * processed.width as usize;
@@ -209,7 +214,9 @@ impl RenderBackend for CpuBackend {
                 eye: eye_mask.as_ref(),
                 teeth: teeth_mask.as_ref(),
             };
-            render_patch(img, input.recipe, &masks, input.lut, &baked_curve, radii)?
+            crate::hair::process_patch(input, img, 0, 0, |src| {
+                render_patch(src, input.recipe, &masks, input.lut, &baked_curve, radii)
+            })?
         };
 
         // Stage 3: Inverse-warp geometric liquify (runs on whole frame with smooth falloff)
@@ -1256,6 +1263,7 @@ mod tests {
         }
 
         let analysis = luminars_vision::VisionAnalysis {
+            hair_mask: None,
             backend_name: "test".into(),
             skin_mask,
             eye_mask: Some(eye_mask),
@@ -1331,6 +1339,7 @@ mod tests {
         };
 
         let analysis = luminars_vision::VisionAnalysis {
+            hair_mask: None,
             backend_name: "test".into(),
             skin_mask: MaskBuffer::filled(32, 32, 0.0).unwrap(),
             eye_mask: None,
