@@ -16,6 +16,7 @@
   - [Iteration 004：纯 Rust 相机 RAW 线性解码扩展（`rawler`）](iterations/004-raw-decoder-rawler.md)
   - [Iteration 005：补齐 Lightroom 标准基础面板全套能力](iterations/005-lightroom-standard-panels.md)
   - [Iteration 006：合并人像清晰度分支与商业级「大师追色」双引擎](iterations/006-color-matching.md)
+  - [Iteration 007：原生 Adobe `.xmp` 预设/内嵌 3D LUT 导入器与相机三原色校准](iterations/007-adobe-xmp-and-calibration.md)
 
 ## 维护约定
 

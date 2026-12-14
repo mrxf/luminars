@@ -3,8 +3,8 @@ mod mcp;
 use clap::{Parser, Subcommand, ValueEnum};
 use luminars_core::Recipe;
 use luminars_service::{
-    ApplyRequest, BatchExportRequest, ColorMatchConfig, ColorMatchMode, LuminarsEngine,
-    MatchColorRequest,
+    ApplyRequest, BatchExportRequest, ColorMatchConfig, ColorMatchMode, ImportXmpRequest,
+    LuminarsEngine, MatchColorRequest,
 };
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -105,6 +105,41 @@ enum Command {
         #[arg(long, default_value_t = 1200)]
         max_edge: u32,
         /// Emit a side-by-side Before | After comparison strip when `--output` is specified.
+        #[arg(long, default_value_t = false)]
+        compare: bool,
+    },
+    /// Import an Adobe Lightroom / Camera Raw `.xmp` Preset or Creative Profile (with embedded 3D LUT).
+    ImportXmp {
+        /// Path to the primary `.xmp` preset or Creative Profile file.
+        xmp: PathBuf,
+        /// Optional companion Creative Profile `.xmp` containing an embedded 3D LUT (`crs:RGBTable`).
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Optional override for 3D LUT opacity in [0.0, 1.0] (defaults to XMP `crs:Look` Amount or 1.0).
+        #[arg(long)]
+        lut_strength: Option<f32>,
+        /// Portrait skin chroma protection when applying the XMP 3D LUT in [0.0, 1.0].
+        #[arg(long, default_value_t = 0.0)]
+        skin_protect: f32,
+        /// Optional destination path to export the extracted Adobe `.cube` 3D LUT.
+        #[arg(long)]
+        out_lut: Option<PathBuf>,
+        /// Optional destination path to export the translated Luminars Recipe JSON.
+        #[arg(long)]
+        out_recipe: Option<PathBuf>,
+        /// Optional source photo to immediately render using the imported XMP preset/LUT.
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Destination path for the rendered photo (requires `--image`).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Render at proxy resolution when `--image` and `--output` are provided.
+        #[arg(long, default_value_t = false)]
+        preview: bool,
+        /// Longest edge in pixels when `--preview` is enabled.
+        #[arg(long, default_value_t = 1200)]
+        max_edge: u32,
+        /// Emit a side-by-side Before | After comparison strip when rendering.
         #[arg(long, default_value_t = false)]
         compare: bool,
     },
@@ -214,6 +249,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 out_lut_path: out_lut,
                 out_recipe_path: out_recipe,
+                output_image_path: output,
+                preview_mode: preview,
+                preview_max_edge: max_edge,
+                side_by_side_compare: compare,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Command::ImportXmp {
+            xmp,
+            profile,
+            lut_strength,
+            skin_protect,
+            out_lut,
+            out_recipe,
+            image,
+            output,
+            preview,
+            max_edge,
+            compare,
+        } => {
+            let engine = LuminarsEngine::with_defaults();
+            let res = engine.import_xmp(&ImportXmpRequest {
+                xmp_path: xmp,
+                profile_xmp_path: profile,
+                lut_strength_override: lut_strength,
+                lut_skin_protect: skin_protect,
+                out_lut_path: out_lut,
+                out_recipe_path: out_recipe,
+                image_path: image,
                 output_image_path: output,
                 preview_mode: preview,
                 preview_max_edge: max_edge,

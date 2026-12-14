@@ -36,8 +36,8 @@ struct ColorUniforms {
 
     grading_balance: f32,
     lut_skin_protect: f32,
-    _pad1: f32,
-    _pad2: f32,
+    calib_shadow_tint: f32,
+    has_calibration: u32,
 
     lut_domain_min: vec4<f32>,
     lut_domain_max: vec4<f32>,
@@ -49,6 +49,11 @@ struct ColorUniforms {
     cg_shadows: vec4<f32>,
     cg_midtones: vec4<f32>,
     cg_highlights: vec4<f32>,
+
+    // Camera Primary Calibration 3x3 matrix rows (neutral-preserving)
+    calib_row0: vec4<f32>,
+    calib_row1: vec4<f32>,
+    calib_row2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: ColorUniforms;
@@ -257,6 +262,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // 1. Exposure + White Balance in linear light
     var rgb = max(px.rgb * params.exposure_mult * vec3<f32>(params.wb_r, params.wb_g, params.wb_b), vec3<f32>(0.0));
+
+    // 1b. Camera Primary Calibration (3x3 neutral-preserving matrix + shadow tint)
+    if (params.has_calibration != 0u) {
+        rgb = max(
+            vec3<f32>(
+                dot(params.calib_row0.rgb, rgb),
+                dot(params.calib_row1.rgb, rgb),
+                dot(params.calib_row2.rgb, rgb),
+            ),
+            vec3<f32>(0.0),
+        );
+        if (abs(params.calib_shadow_tint) > 1e-4) {
+            let y_cal = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let sw_t = pow(1.0 - clamp(y_cal / 0.30, 0.0, 1.0), 2.0);
+            rgb = max(
+                vec3<f32>(
+                    rgb.r * (1.0 + params.calib_shadow_tint * 0.07 * sw_t),
+                    rgb.g * (1.0 - params.calib_shadow_tint * 0.14 * sw_t),
+                    rgb.b * (1.0 + params.calib_shadow_tint * 0.07 * sw_t),
+                ),
+                vec3<f32>(0.0),
+            );
+        }
+    }
 
     // 2. Smooth Highlights / Shadows / Whites / Blacks
     if (abs(params.highlights) > 1e-4 || abs(params.shadows) > 1e-4 || abs(params.whites) > 1e-4 || abs(params.blacks) > 1e-4) {

@@ -144,6 +144,20 @@ pub struct Lut3D {
 }
 
 impl Lut3D {
+    /// Load a 3D LUT from either a standard Adobe `.cube` file or an Adobe `.xmp` Creative Profile
+    /// containing an embedded `crs:RGBTable`.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let is_xmp = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"));
+        if is_xmp {
+            crate::xmp::extract_lut_from_xmp_file(path)
+        } else {
+            Self::from_cube_file(path)
+        }
+    }
+
     pub fn from_cube_file(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|source| LuminarsError::Io {
             path: Some(path.to_path_buf()),

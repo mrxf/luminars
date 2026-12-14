@@ -257,3 +257,164 @@ fn end_to_end_color_match_exports_cube_recipe_and_renders() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn end_to_end_import_xmp_links_companion_profile_and_renders() {
+    use luminars_core::Lut3D;
+    use luminars_service::ImportXmpRequest;
+
+    let tmp = std::env::temp_dir().join(format!("luminars_xmp_e2e_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src_path = tmp.join("portrait.png");
+    create_synthetic_portrait(&src_path);
+
+    // Build a valid Adobe Base85 + Zlib 2x2x2 warm RGBTable in a companion Look .xmp
+    // We encode a simple 2x2x2 table directly via raw zlib + Adobe Base85.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1u32.to_le_bytes()); // version
+    raw.extend_from_slice(&1u32.to_le_bytes()); // method
+    raw.extend_from_slice(&3u32.to_le_bytes()); // dims
+    raw.extend_from_slice(&2u32.to_le_bytes()); // divisions = 2
+    for r in 0..2u16 {
+        let id_r = r * 65535;
+        for g in 0..2u16 {
+            let id_g = g * 65535;
+            for b in 0..2u16 {
+                let id_b = b * 65535;
+                let tgt_r: u16 = if r == 0 { 4000 } else { 65535 };
+                let tgt_g = id_g;
+                let tgt_b: u16 = if b == 0 { 0 } else { 52000 };
+                raw.extend_from_slice(&tgt_r.wrapping_sub(id_r).to_le_bytes());
+                raw.extend_from_slice(&tgt_g.wrapping_sub(id_g).to_le_bytes());
+                raw.extend_from_slice(&tgt_b.wrapping_sub(id_b).to_le_bytes());
+            }
+        }
+    }
+    raw.extend_from_slice(&0u32.to_le_bytes()); // sRGB primaries
+    raw.extend_from_slice(&1u32.to_le_bytes()); // sRGB gamma
+    raw.extend_from_slice(&[0u8; 20]);
+
+    // Store uncompressed zlib block (RFC 1950 header 0x78 0x01 + non-compressed deflate block + adler32)
+    let mut zbytes = vec![0x78u8, 0x01u8];
+    let len = raw.len() as u16;
+    zbytes.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    zbytes.extend_from_slice(&len.to_le_bytes());
+    zbytes.extend_from_slice(&(!len).to_le_bytes());
+    zbytes.extend_from_slice(&raw);
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in &raw {
+        s1 = (s1 + byte as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zbytes.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut payload = Vec::with_capacity(4 + zbytes.len());
+    payload.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&zbytes);
+
+    const B85: &[u8; 85] =
+        b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?`'|()[]{}@%$#";
+    let mut b85_str = String::new();
+    let mut i = 0;
+    while i < payload.len() {
+        let rem = (payload.len() - i).min(4);
+        let mut buf = [0u8; 4];
+        buf[..rem].copy_from_slice(&payload[i..i + rem]);
+        let mut val = u32::from_le_bytes(buf) as u64;
+        for _ in 0..(rem + 1) {
+            b85_str.push(B85[(val % 85) as usize] as char);
+            val /= 85;
+        }
+        i += rem;
+    }
+
+    let profile_path = tmp.join("film_look_profile.xmp");
+    let profile_xml = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   crs:PresetType="Look"
+   crs:UUID="AABBCCDD11223344"
+   crs:RGBTable="DEAD1234"
+   crs:Table_DEAD1234="{b85_str}">
+   <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Test Warm Profile</rdf:li></rdf:Alt></crs:Name>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#
+    );
+    std::fs::write(&profile_path, profile_xml).unwrap();
+
+    let preset_path = tmp.join("film_preset.xmp");
+    let preset_xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   crs:PresetType="Normal"
+   crs:UUID="9988776655443322"
+   crs:Contrast2012="+12"
+   crs:Vibrance="+25"
+   crs:RedHue="+8"
+   crs:GrainAmount="18">
+   <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Test Film Preset</rdf:li></rdf:Alt></crs:Name>
+   <crs:Look>
+    <rdf:Description crs:UUID="AABBCCDD11223344" crs:Amount="0.75"/>
+   </crs:Look>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#;
+    std::fs::write(&preset_path, preset_xml).unwrap();
+
+    let out_lut = tmp.join("exported.cube");
+    let out_recipe = tmp.join("exported_recipe.json");
+    let out_img = tmp.join("preview_xmp.jpg");
+
+    let engine = LuminarsEngine::with_defaults();
+    let res = engine
+        .import_xmp(&ImportXmpRequest {
+            xmp_path: preset_path,
+            profile_xmp_path: None, // should auto-discover film_look_profile.xmp by UUID!
+            lut_strength_override: None,
+            lut_skin_protect: 0.5,
+            out_lut_path: Some(out_lut.clone()),
+            out_recipe_path: Some(out_recipe.clone()),
+            image_path: Some(src_path.clone()),
+            output_image_path: Some(out_img.clone()),
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: true,
+        })
+        .unwrap();
+
+    assert!(res.has_embedded_lut);
+    assert_eq!(res.lut_size, Some(2));
+    assert!(res.matched_companion_profile.is_some());
+    assert!((res.recipe.color.lut_strength - 0.75).abs() < 1e-4);
+    assert!((res.recipe.color.lut_skin_protect - 0.5).abs() < 1e-4);
+    assert!((res.recipe.color.calibration.red_hue - 0.08).abs() < 1e-4);
+    assert!(out_lut.is_file());
+    assert!(out_recipe.is_file());
+    assert!(out_img.is_file());
+
+    // Also verify Lut3D::from_file / apply_recipe works pointing directly at the .xmp profile!
+    let direct_lut = Lut3D::from_file(&profile_path).unwrap();
+    assert_eq!(direct_lut.size, 2);
+    let mut direct_recipe = res.recipe.clone();
+    direct_recipe.color.lut_path = Some(profile_path);
+    let direct_out = tmp.join("direct_from_xmp.png");
+    engine
+        .apply_recipe(&ApplyRequest {
+            input_path: src_path,
+            output_path: direct_out.clone(),
+            recipe: direct_recipe,
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: false,
+        })
+        .unwrap();
+    assert!(direct_out.is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

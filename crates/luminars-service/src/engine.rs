@@ -4,7 +4,7 @@ use crate::quality::{PortraitQuality, assess_portrait};
 use crate::cache::{AssetCache, CachedAsset, FileFingerprint};
 use luminars_core::{
     ImageDecoder, ImageEncoder, ImageInspection, Lut3D, OutputFormat, Recipe, Result,
-    StandardImageIo,
+    StandardImageIo, XmpMetadata, find_companion_profile_by_uuid, parse_xmp_file,
 };
 use luminars_render::{
     RenderBackend, RenderInput, RenderOptions, compose_before_after, create_best_backend,
@@ -152,6 +152,64 @@ pub struct MatchColorResponse {
     pub elapsed_ms: u64,
 }
 
+/// Request payload for `import_xmp` (Adobe Lightroom / ACR `.xmp` Preset & Creative Profile).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportXmpRequest {
+    /// Path to the primary `.xmp` Preset or Creative Profile file.
+    pub xmp_path: PathBuf,
+    /// Optional explicit companion Creative Profile `.xmp` containing `crs:RGBTable`.
+    /// When omitted, Luminars automatically scans the preset's directory for a matching `crs:UUID`.
+    #[serde(default)]
+    pub profile_xmp_path: Option<PathBuf>,
+    /// Optional override for 3D LUT opacity in `[0.0, 1.0]` (defaults to XMP `crs:Look` Amount or `1.0`).
+    #[serde(default)]
+    pub lut_strength_override: Option<f32>,
+    /// Portrait skin chroma protection when applying the XMP 3D LUT (`[0.0, 1.0]`).
+    #[serde(default)]
+    pub lut_skin_protect: f32,
+    /// Optional destination path to export the extracted Adobe `.cube` 3D LUT file.
+    #[serde(default)]
+    pub out_lut_path: Option<PathBuf>,
+    /// Optional destination path to export the translated Luminars Recipe JSON file.
+    #[serde(default)]
+    pub out_recipe_path: Option<PathBuf>,
+    /// Optional source photo path to immediately render with the imported XMP preset/LUT.
+    #[serde(default)]
+    pub image_path: Option<PathBuf>,
+    /// Optional destination path for the rendered photo (requires `image_path`).
+    #[serde(default)]
+    pub output_image_path: Option<PathBuf>,
+    /// Render against the cached proxy image (~1200px) when rendering (default: true).
+    #[serde(default = "default_true")]
+    pub preview_mode: bool,
+    /// Optional custom max edge for preview mode (defaults to 1200px).
+    #[serde(default = "default_preview_edge")]
+    pub preview_max_edge: u32,
+    /// When true and rendering, outputs a side-by-side `Before | After` strip.
+    #[serde(default)]
+    pub side_by_side_compare: bool,
+}
+
+/// Structured result returned after `import_xmp`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ImportXmpResponse {
+    pub metadata: XmpMetadata,
+    pub has_embedded_lut: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_companion_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_lut_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_recipe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<ApplyResponse>,
+    pub recipe: Recipe,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
+}
+
 /// Core stateful service object shared across CLI invocations, MCP server sessions, and daemons.
 pub struct LuminarsEngine {
     decoder: Arc<dyn ImageDecoder>,
@@ -256,7 +314,7 @@ impl LuminarsEngine {
         if let Some(existing) = self.luts.read().expect("lut cache poisoned").get(&canonical) {
             return Ok(existing.clone());
         }
-        let parsed = Arc::new(Lut3D::from_cube_file(&canonical)?);
+        let parsed = Arc::new(Lut3D::from_file(&canonical)?);
         self.luts
             .write()
             .expect("lut cache poisoned")
@@ -563,6 +621,204 @@ impl LuminarsEngine {
             recipe: matched.recipe,
             reference_style: matched.reference_style,
             diagnostics: matched.diagnostics,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Tool 5: Import an Adobe Lightroom / Camera Raw `.xmp` Preset and/or Creative Profile
+    /// (decoding embedded 16-bit `crs:RGBTable` 3D LUTs), optionally exporting `.cube` + `Recipe`
+    /// and immediately rendering a preview or full-resolution photo.
+    pub fn import_xmp(&self, req: &ImportXmpRequest) -> Result<ImportXmpResponse> {
+        let started = Instant::now();
+        let mut parsed = parse_xmp_file(&req.xmp_path)?;
+        let mut lut = parsed.embedded_lut.take();
+        let mut lut_source_path: Option<PathBuf> = lut.as_ref().map(|_| req.xmp_path.clone());
+        let mut matched_companion_profile: Option<String> = None;
+
+        // Resolve explicit or UUID-matched companion Creative Profile (.xmp with crs:RGBTable)
+        if let Some(profile_path) = &req.profile_xmp_path {
+            let prof = parse_xmp_file(profile_path)?;
+            if let Some(prof_lut) = prof.embedded_lut {
+                if let (Some(expected_uuid), Some(actual_uuid)) =
+                    (&parsed.metadata.look_uuid, &prof.metadata.uuid)
+                    && !expected_uuid.eq_ignore_ascii_case(actual_uuid)
+                {
+                    parsed.warnings.push(format!(
+                        "Explicit profile {} (UUID {actual_uuid}) differs from preset crs:Look UUID {expected_uuid}; applying explicit profile LUT as requested.",
+                        profile_path.display()
+                    ));
+                }
+                if parsed.metadata.lut_primaries.is_none() {
+                    parsed.metadata.lut_primaries = prof.metadata.lut_primaries;
+                    parsed.metadata.lut_gamma = prof.metadata.lut_gamma;
+                }
+                lut = Some(prof_lut);
+                lut_source_path = Some(profile_path.clone());
+                matched_companion_profile = Some(profile_path.display().to_string());
+            } else {
+                parsed.warnings.push(format!(
+                    "Explicit profile {} does not contain an embedded crs:RGBTable 3D LUT.",
+                    profile_path.display()
+                ));
+            }
+        } else if lut.is_none()
+            && let Some(look_uuid) = parsed.metadata.look_uuid.clone()
+            && let Some(parent_dir) = req.xmp_path.parent()
+        {
+            if let Some(found) = find_companion_profile_by_uuid(parent_dir, &look_uuid) {
+                let prof = parse_xmp_file(&found)?;
+                if let Some(prof_lut) = prof.embedded_lut {
+                    parsed.metadata.lut_primaries = prof.metadata.lut_primaries;
+                    parsed.metadata.lut_gamma = prof.metadata.lut_gamma;
+                    lut = Some(prof_lut);
+                    lut_source_path = Some(found.clone());
+                    matched_companion_profile = Some(found.display().to_string());
+                }
+            } else {
+                parsed.warnings.push(format!(
+                    "Preset references companion Look Profile UUID {look_uuid} (Amount={:.2}), which was not found in {}; pass `profile_xmp_path` to pair a Creative Profile LUT.",
+                    parsed.metadata.look_amount.unwrap_or(1.0),
+                    parent_dir.display()
+                ));
+            }
+        }
+
+        // Configure LUT opacity, skin protection, and recipe.color.lut_path
+        let mut recipe = parsed.recipe;
+        let out_lut_path_str = if let Some(ref lut_val) = lut {
+            recipe.color.lut_strength = req
+                .lut_strength_override
+                .or(parsed.metadata.look_amount)
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            recipe.color.lut_skin_protect = req.lut_skin_protect.clamp(0.0, 1.0);
+
+            if let Some(out_lut) = &req.out_lut_path {
+                lut_val.write_cube_file(out_lut)?;
+                let canonical =
+                    std::fs::canonicalize(out_lut).unwrap_or_else(|_| out_lut.to_path_buf());
+                self.luts
+                    .write()
+                    .expect("lut cache poisoned")
+                    .insert(canonical, Arc::new(lut_val.clone()));
+                recipe.color.lut_path = Some(out_lut.clone());
+                Some(out_lut.display().to_string())
+            } else {
+                // Point directly to the .xmp file; Lut3D::from_file decodes .xmp natively!
+                recipe.color.lut_path = lut_source_path;
+                None
+            }
+        } else {
+            if req.out_lut_path.is_some() {
+                parsed.warnings.push(
+                    "out_lut_path was requested, but neither the preset nor companion profile contained an embedded 3D LUT."
+                        .into(),
+                );
+            }
+            None
+        };
+
+        recipe.validate()?;
+
+        let out_recipe_path_str = if let Some(recipe_path) = &req.out_recipe_path {
+            if let Some(parent) = recipe_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|source| {
+                    luminars_core::LuminarsError::Io {
+                        path: Some(parent.to_path_buf()),
+                        source,
+                    }
+                })?;
+            }
+            let json_text = serde_json::to_string_pretty(&recipe)?;
+            std::fs::write(recipe_path, json_text).map_err(|source| {
+                luminars_core::LuminarsError::Io {
+                    path: Some(recipe_path.clone()),
+                    source,
+                }
+            })?;
+            Some(recipe_path.display().to_string())
+        } else {
+            None
+        };
+
+        let rendered = if let (Some(img_path), Some(out_img_path)) =
+            (&req.image_path, &req.output_image_path)
+        {
+            let render_start = Instant::now();
+            let (asset, cache_hit) =
+                self.get_or_analyze_asset(img_path, req.preview_max_edge)?;
+            let source_img = if req.preview_mode {
+                if asset.preview_image.long_edge() > req.preview_max_edge {
+                    Arc::new(
+                        asset
+                            .preview_image
+                            .downscale_to_max_edge(req.preview_max_edge)?,
+                    )
+                } else {
+                    asset.preview_image.clone()
+                }
+            } else {
+                Arc::new(self.decoder.decode_path(img_path)?)
+            };
+
+            let rendered_img = self.backend.render(&RenderInput {
+                image: &source_img,
+                recipe: &recipe,
+                analysis: Some(&asset.analysis),
+                lut: lut.as_ref(),
+                options: RenderOptions::default(),
+            })?;
+
+            let portrait_quality =
+                assess_portrait(&source_img, &rendered_img, &asset.analysis, &recipe);
+            let final_img = if req.side_by_side_compare {
+                let aligned;
+                let before = if recipe.geometry.is_noop() {
+                    source_img.as_ref()
+                } else {
+                    aligned = luminars_render::cpu::apply_geometry(&source_img, &recipe.geometry)?;
+                    &aligned
+                };
+                compose_before_after(before, &rendered_img)?
+            } else {
+                rendered_img
+            };
+
+            let fmt = OutputFormat::from_path(
+                out_img_path,
+                recipe.output.jpeg_quality,
+                recipe.output.bit_depth_16 && !req.preview_mode,
+            );
+            self.encoder.encode_path(&final_img, out_img_path, fmt)?;
+
+            Some(ApplyResponse {
+                output_path: out_img_path.display().to_string(),
+                width: final_img.width,
+                height: final_img.height,
+                preview_mode: req.preview_mode,
+                side_by_side_compare: req.side_by_side_compare,
+                render_backend: self.backend.name().to_string(),
+                vision_backend: asset.analysis.backend_name.clone(),
+                cache_hit,
+                portrait_quality,
+                elapsed_ms: render_start.elapsed().as_millis() as u64,
+            })
+        } else {
+            None
+        };
+
+        Ok(ImportXmpResponse {
+            metadata: parsed.metadata,
+            has_embedded_lut: lut.is_some(),
+            lut_size: lut.as_ref().map(|l| l.size),
+            matched_companion_profile,
+            out_lut_path: out_lut_path_str,
+            out_recipe_path: out_recipe_path_str,
+            rendered,
+            recipe,
+            warnings: parsed.warnings,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }

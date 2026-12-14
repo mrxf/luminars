@@ -6,6 +6,11 @@ Detailed design context and verification logs for each milestone live in [`docs/
 ## [Unreleased]
 
 ### Added
+- **Iteration 007** ([docs/iterations/007-adobe-xmp-and-calibration.md](docs/iterations/007-adobe-xmp-and-calibration.md)):
+  - Added native Adobe Lightroom / Camera Raw `.xmp` Preset & Creative Profile importer (`luminars_core::xmp`): decodes embedded 16-bit `crs:RGBTable` 3D LUTs (Adobe Base85 + Zlib + 16-bit wrapping residual grid + sRGB/AdobeRGB/ProPhoto/P3 & Linear/sRGB/1.8 gamma conversion) and maps full Basic, 8-band HSL, Parametric/RGB/Channel Curves, 3-Way Color Grading, Camera Calibration, Detail, Vignette, and Film Grain settings into `Recipe v1`.
+  - Added `color.calibration` (neutral-preserving 3×3 linear RGB primary calibration matrix + shadow tint) across `Recipe v1`, `CpuBackend`, and `color_grade.wgsl` with Vulkan GPU vs CPU parity (`Δ < 1e-3`).
+  - Upgraded `Lut3D::from_file` and `LuminarsEngine::load_lut_cached` to load `.xmp` Creative Profiles directly as 3D LUTs alongside `.cube`.
+  - Exposed `LuminarsEngine::import_xmp` (with automatic sibling UUID companion-profile discovery), `luminars import-xmp` CLI subcommand, and `import_xmp` MCP JSON-RPC 2.0 tool.
 - **Iteration 006** ([docs/iterations/006-color-matching.md](docs/iterations/006-color-matching.md)):
   - Merged `fix/portrait-retouch-clarity` (portrait clarity / dark-feature preservation + `portrait_quality` metrics + aligned crop comparison) into `main`.
   - Added dual-engine commercial Color Matching ("大师追色"):

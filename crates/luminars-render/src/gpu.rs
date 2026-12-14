@@ -60,8 +60,8 @@ struct ColorUniforms {
 
     grading_balance: f32,
     lut_skin_protect: f32,
-    _pad1: f32,
-    _pad2: f32,
+    calib_shadow_tint: f32,
+    has_calibration: u32,
 
     lut_domain_min: [f32; 4],
     lut_domain_max: [f32; 4],
@@ -71,6 +71,10 @@ struct ColorUniforms {
     cg_shadows: [f32; 4],
     cg_midtones: [f32; 4],
     cg_highlights: [f32; 4],
+
+    calib_row0: [f32; 4],
+    calib_row1: [f32; 4],
+    calib_row2: [f32; 4],
 }
 
 #[repr(C)]
@@ -983,6 +987,8 @@ impl WgpuBackend {
             hsl_bands[i] = [bands[i].hue, bands[i].saturation, bands[i].luminance, 0.0];
         }
         let cg = &color.color_grading;
+        let cal = &color.calibration;
+        let cal_mat = cal.to_linear_matrix();
 
         let color_uniforms = ColorUniforms {
             exposure_mult: 2.0f32.powf(color.exposure),
@@ -1011,8 +1017,8 @@ impl WgpuBackend {
             height: h,
             grading_balance: cg.balance,
             lut_skin_protect: color.lut_skin_protect,
-            _pad1: 0.0,
-            _pad2: 0.0,
+            calib_shadow_tint: cal.shadow_tint,
+            has_calibration: u32::from(!cal.is_noop()),
             lut_domain_min: dom_min,
             lut_domain_max: dom_max,
             hsl_bands,
@@ -1024,6 +1030,9 @@ impl WgpuBackend {
                 cg.highlights.luminance,
                 0.0,
             ],
+            calib_row0: [cal_mat[0][0], cal_mat[0][1], cal_mat[0][2], 0.0],
+            calib_row1: [cal_mat[1][0], cal_mat[1][1], cal_mat[1][2], 0.0],
+            calib_row2: [cal_mat[2][0], cal_mat[2][1], cal_mat[2][2], 0.0],
         };
         let color_u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("color-u"),

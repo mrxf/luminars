@@ -172,6 +172,14 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     recipe.color.color_grading.highlights.hue = 42.0;
     recipe.color.color_grading.highlights.saturation = 0.15;
     recipe.color.color_grading.balance = 0.10;
+    // Camera Primary Calibration
+    recipe.color.calibration.shadow_tint = 0.12;
+    recipe.color.calibration.red_hue = 0.15;
+    recipe.color.calibration.red_saturation = 0.18;
+    recipe.color.calibration.green_hue = 0.10;
+    recipe.color.calibration.green_saturation = -0.12;
+    recipe.color.calibration.blue_hue = -0.08;
+    recipe.color.calibration.blue_saturation = 0.20;
     // 3D LUT with portrait skin hue protection
     recipe.color.lut_strength = 0.65;
     recipe.color.lut_skin_protect = 0.65;

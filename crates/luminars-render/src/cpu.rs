@@ -342,6 +342,9 @@ pub fn apply_color_pipeline(
         || color.skin_tone.saturation.abs() > 1e-4
         || color.skin_tone.luminance.abs() > 1e-4;
     let has_grading = !color.color_grading.is_noop();
+    let has_calibration = !color.calibration.is_noop();
+    let calib_mat = color.calibration.to_linear_matrix();
+    let calib_shadow_tint = color.calibration.shadow_tint;
 
     let pixels: Vec<[f32; 4]> = src
         .pixels
@@ -352,6 +355,23 @@ pub fn apply_color_pipeline(
             let mut r = (px[0] * exp_mult * wb[0]).max(0.0);
             let mut g = (px[1] * exp_mult * wb[1]).max(0.0);
             let mut b = (px[2] * exp_mult * wb[2]).max(0.0);
+
+            // 1b. Camera Primary Calibration (3x3 neutral-preserving primary matrix + shadow tint)
+            if has_calibration {
+                let cr = (calib_mat[0][0] * r + calib_mat[0][1] * g + calib_mat[0][2] * b).max(0.0);
+                let cg = (calib_mat[1][0] * r + calib_mat[1][1] * g + calib_mat[1][2] * b).max(0.0);
+                let cb = (calib_mat[2][0] * r + calib_mat[2][1] * g + calib_mat[2][2] * b).max(0.0);
+                r = cr;
+                g = cg;
+                b = cb;
+                if calib_shadow_tint.abs() > 1e-4 {
+                    let y = linear_luma([r, g, b]);
+                    let sw_t = (1.0 - (y / 0.30).clamp(0.0, 1.0)).powi(2);
+                    g = (g * (1.0 - calib_shadow_tint * 0.14 * sw_t)).max(0.0);
+                    r = (r * (1.0 + calib_shadow_tint * 0.07 * sw_t)).max(0.0);
+                    b = (b * (1.0 + calib_shadow_tint * 0.07 * sw_t)).max(0.0);
+                }
+            }
 
             // 2. Smooth Highlights / Shadows / Whites / Blacks in linear space
             if has_tone {

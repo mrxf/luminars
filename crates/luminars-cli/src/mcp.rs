@@ -4,7 +4,9 @@
 //! so repeated `apply_recipe` preview iterations hit the in-memory `AssetCache`.
 
 use luminars_core::Recipe;
-use luminars_service::{ApplyRequest, BatchExportRequest, LuminarsEngine, MatchColorRequest};
+use luminars_service::{
+    ApplyRequest, BatchExportRequest, ImportXmpRequest, LuminarsEngine, MatchColorRequest,
+};
 use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,6 +147,11 @@ fn tool_definitions() -> Value {
             "inputSchema": serde_json::to_value(schema_for!(MatchColorRequest)).unwrap()
         },
         {
+            "name": "import_xmp",
+            "description": "Import an Adobe Lightroom / Camera Raw `.xmp` Preset (Basic tone, 8-band HSL, RGB/channel curves, 3-way color grading, camera primary calibration, grain) and/or Creative Profile (decoding embedded 16-bit `crs:RGBTable` 3D LUTs into standard sRGB `.cube`). Automatically links sibling companion profiles by UUID, optionally exports `.cube` + `Recipe` JSON, and can immediately render a preview.",
+            "inputSchema": serde_json::to_value(schema_for!(ImportXmpRequest)).unwrap()
+        },
+        {
             "name": "batch_export",
             "description": "Apply a validated Recipe in parallel across a list of full-resolution photos from the same shoot. Semantic skin masks and facial anchors are computed per image automatically.",
             "inputSchema": serde_json::to_value(schema_for!(BatchExportRequest)).unwrap()
@@ -195,6 +202,14 @@ fn handle_tool_call(engine: &LuminarsEngine, id: Value, params: Value) -> JsonRp
             .and_then(|a| {
                 engine
                     .match_color(&a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }),
+        "import_xmp" => serde_json::from_value::<ImportXmpRequest>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .import_xmp(&a)
                     .map_err(|e| e.to_string())
                     .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
             }),

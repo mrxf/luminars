@@ -158,6 +158,15 @@ impl Recipe {
         }
         check("color.color_grading.balance", cg.balance, -1.0, 1.0)?;
 
+        let cal = &c.calibration;
+        check("color.calibration.shadow_tint", cal.shadow_tint, -1.0, 1.0)?;
+        check("color.calibration.red_hue", cal.red_hue, -1.0, 1.0)?;
+        check("color.calibration.red_saturation", cal.red_saturation, -1.0, 1.0)?;
+        check("color.calibration.green_hue", cal.green_hue, -1.0, 1.0)?;
+        check("color.calibration.green_saturation", cal.green_saturation, -1.0, 1.0)?;
+        check("color.calibration.blue_hue", cal.blue_hue, -1.0, 1.0)?;
+        check("color.calibration.blue_saturation", cal.blue_saturation, -1.0, 1.0)?;
+
         // ---- Detail Pipeline ----
         let d = &self.detail;
         check("detail.clarity", d.clarity, -1.0, 1.0)?;
@@ -299,7 +308,9 @@ pub struct ColorPipeline {
     pub tone_curve: ToneCurve,
     /// Three-way split toning / Color Grading wheels (Shadows, Midtones, Highlights + Balance).
     pub color_grading: ColorGrading,
-    /// Optional path to an Adobe `.cube` 3D LUT file.
+    /// Camera primary calibration (RGB primary hue/saturation + shadow tint, matching ACR/Lightroom Calibration).
+    pub calibration: CameraCalibration,
+    /// Optional path to an Adobe `.cube` 3D LUT file (or an Adobe `.xmp` Creative Profile containing `crs:RGBTable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lut_path: Option<PathBuf>,
     /// Blending opacity of the 3D LUT (`[0.0, 1.0]`).
@@ -328,10 +339,109 @@ impl Default for ColorPipeline {
             skin_tone: SkinToneAdjust::default(),
             tone_curve: ToneCurve::default(),
             color_grading: ColorGrading::default(),
+            calibration: CameraCalibration::default(),
             lut_path: None,
             lut_strength: 1.0,
             lut_skin_protect: 0.0,
         }
+    }
+}
+
+/// Lightroom / ACR Camera Calibration primary hue/saturation & shadow tint controls.
+///
+/// All values are normalized to `[-1.0, +1.0]` (mapping directly from ACR `[-100, +100]`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct CameraCalibration {
+    /// Green-magenta tint bias in deep shadows (`[-1.0, +1.0]`).
+    pub shadow_tint: f32,
+    /// Red primary hue rotation (`[-1.0, +1.0]`; positive shifts Red toward Orange/Yellow).
+    pub red_hue: f32,
+    /// Red primary saturation (`[-1.0, +1.0]`).
+    pub red_saturation: f32,
+    /// Green primary hue rotation (`[-1.0, +1.0]`; positive shifts Green toward Cyan/Blue).
+    pub green_hue: f32,
+    /// Green primary saturation (`[-1.0, +1.0]`).
+    pub green_saturation: f32,
+    /// Blue primary hue rotation (`[-1.0, +1.0]`; positive shifts Blue toward Purple/Magenta).
+    pub blue_hue: f32,
+    /// Blue primary saturation (`[-1.0, +1.0]`).
+    pub blue_saturation: f32,
+}
+
+impl CameraCalibration {
+    pub fn is_noop(&self) -> bool {
+        self.shadow_tint.abs() < 1e-4
+            && self.red_hue.abs() < 1e-4
+            && self.red_saturation.abs() < 1e-4
+            && self.green_hue.abs() < 1e-4
+            && self.green_saturation.abs() < 1e-4
+            && self.blue_hue.abs() < 1e-4
+            && self.blue_saturation.abs() < 1e-4
+    }
+
+    /// Build a row-normalized 3×3 linear RGB primary calibration matrix (`M * [1,1,1]^T = [1,1,1]^T`).
+    ///
+    /// Preserves exact neutral grays while rotating & scaling Red, Green, and Blue primaries
+    /// smoothly in linear Rec.709 light.
+    pub fn to_linear_matrix(&self) -> [[f32; 3]; 3] {
+        if self.red_hue.abs() < 1e-4
+            && self.red_saturation.abs() < 1e-4
+            && self.green_hue.abs() < 1e-4
+            && self.green_saturation.abs() < 1e-4
+            && self.blue_hue.abs() < 1e-4
+            && self.blue_saturation.abs() < 1e-4
+        {
+            return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        }
+
+        // Rotate each basis primary around the neutral gray axis u = (1, 1, 1)/sqrt(3)
+        // using Rodrigues' rotation formula, then scale its chromatic deviation from gray.
+        let inv_s3 = 1.0 / 3.0f32.sqrt();
+        let u = [inv_s3, inv_s3, inv_s3];
+        let rotate_and_sat = |basis: [f32; 3], hue: f32, sat: f32| -> [f32; 3] {
+            // Negative angle aligns positive hue with ACR convention (R->Y, G->C, B->M)
+            let theta = -hue * 24.0f32.to_radians();
+            let (s, c) = theta.sin_cos();
+            let dot = basis[0] * u[0] + basis[1] * u[1] + basis[2] * u[2];
+            let cross = [
+                u[1] * basis[2] - u[2] * basis[1],
+                u[2] * basis[0] - u[0] * basis[2],
+                u[0] * basis[1] - u[1] * basis[0],
+            ];
+            let mut v = [
+                basis[0] * c + cross[0] * s + u[0] * dot * (1.0 - c),
+                basis[1] * c + cross[1] * s + u[1] * dot * (1.0 - c),
+                basis[2] * c + cross[2] * s + u[2] * dot * (1.0 - c),
+            ];
+            let avg = (v[0] + v[1] + v[2]) / 3.0;
+            let scale = (1.0 + sat * 0.45).clamp(0.25, 1.85);
+            v[0] = avg + (v[0] - avg) * scale;
+            v[1] = avg + (v[1] - avg) * scale;
+            v[2] = avg + (v[2] - avg) * scale;
+            v
+        };
+
+        let col_r = rotate_and_sat([1.0, 0.0, 0.0], self.red_hue, self.red_saturation);
+        let col_g = rotate_and_sat([0.0, 1.0, 0.0], self.green_hue, self.green_saturation);
+        let col_b = rotate_and_sat([0.0, 0.0, 1.0], self.blue_hue, self.blue_saturation);
+
+        let mut m = [
+            [col_r[0], col_g[0], col_b[0]],
+            [col_r[1], col_g[1], col_b[1]],
+            [col_r[2], col_g[2], col_b[2]],
+        ];
+
+        // Normalize each row to sum to 1.0 so neutral grays remain invariant
+        for row in &mut m {
+            let sum = row[0] + row[1] + row[2];
+            if sum.abs() > 1e-5 {
+                row[0] /= sum;
+                row[1] /= sum;
+                row[2] /= sum;
+            }
+        }
+        m
     }
 }
 
