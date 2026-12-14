@@ -1,0 +1,16 @@
+crates/luminars-render/src/cpu.rs
+  h_8f297825d1fe21 1250,1254-1256,1276-1288,1293,1299,1301-1302,1305-1306,1308
+crates/luminars-vision/src/onnx.rs
+  h_8f297825d1fe21 874-878,882-883,887-888
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.1",
+  "base_commit_sha": "e53b333c863bbd257d5f01d8d99b59b06f000058",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
