@@ -265,10 +265,12 @@ impl RenderBackend for CpuBackend {
         };
 
         // Stage 2b-hair: Hair refinement (RemoveWhiteHair & HairGloss inside BiSeNet hair mask)
+        // Use bilinear upsampling rather than guided filtering so bright white hair strands
+        // embedded in dark hair are NOT punched out of the mask by bright-wall intensity correlation.
         if !input.recipe.retouch.hair_retouch.is_noop()
             && let Some(hair_coarse) = input.analysis.and_then(|a| a.hair_mask.as_ref())
         {
-            let hair_m = guided_filter_upsample(hair_coarse, &frame, 0.006, 8e-4)?;
+            let hair_m = hair_coarse.resize_bilinear(frame.width, frame.height)?;
             frame = apply_hair_retouch(&frame, &hair_m, &input.recipe.retouch.hair_retouch)?;
         }
 
@@ -1687,8 +1689,12 @@ fn apply_hair_retouch(
     let rwh = cfg.remove_white_hair;
     let gloss = cfg.gloss;
 
-    // Precompute local surrounding hair luminance so white strands embedded in dark hair
-    // are cleanly distinguished from bright, uniform background wall pixels at the hair edge.
+    // Precompute Lab L* map for bidirectional dark-hair bracketing.
+    // A white/grey hair strand is a thin bright filament bracketed by dark hair on BOTH sides
+    // along at least one of the 4 axes (H, V, D1, D2). By contrast, a bright wall pixel at the
+    // hair boundary or a forehead skin pixel only has dark hair on ONE side (if any), so its
+    // opposing-pair max luminance stays bright — eliminating halos completely while catching
+    // every white strand inside the hair.
     let w = src.width as usize;
     let h = src.height as usize;
     let luma_l: Vec<f32> = src
@@ -1696,11 +1702,17 @@ fn apply_hair_retouch(
         .iter()
         .map(|p| linear_rgb_to_lab([p[0], p[1], p[2]])[0])
         .collect();
-    let surround_r = ((src.short_edge() as f32 * 0.012).round() as usize).clamp(4, 18);
-    let local_l_mean = box_filter(&luma_l, w, h, surround_r);
+    let short = src.short_edge() as f32;
+    let d1 = ((short * 0.003).round() as isize).clamp(2, 6);
+    let d2 = ((short * 0.007).round() as isize).clamp(5, 13);
+    let d3 = ((short * 0.013).round() as isize).clamp(9, 22);
+    let radii = [d1, d2, d3];
 
-    // Erode hair_mask slightly so soft flyaway boundary pixels overlapping the wall are excluded
-    let hair_eroded = box_filter(&hair_mask.data, w, h, (surround_r / 2).clamp(2, 6));
+    let sample_l = |x: isize, y: isize| -> f32 {
+        let cx = x.clamp(0, (w as isize) - 1) as usize;
+        let cy = y.clamp(0, (h as isize) - 1) as usize;
+        luma_l[cy * w + cx]
+    };
 
     let pixels: Vec<[f32; 4]> = src
         .pixels
@@ -1708,33 +1720,52 @@ fn apply_hair_retouch(
         .enumerate()
         .map(|(idx, &orig)| {
             let hw = hair_mask.data[idx];
-            if hw <= 1e-3 {
+            if hw <= 0.15 {
                 return orig;
             }
+            let x = (idx % w) as isize;
+            let y = (idx / w) as isize;
             let mut lab = linear_rgb_to_lab([orig[0], orig[1], orig[2]]);
             let mut modified = false;
+            let mut white_hair_w = 0.0f32;
 
-            if rwh > 1e-4 {
-                // Strict interior hair gate + dark-hair surround gate prevents ANY halo on bright walls
-                let interior_hair = smoothstep(0.58, 0.88, hw) * smoothstep(0.55, 0.85, hair_eroded[idx]);
-                let in_dark_surround = 1.0 - smoothstep(42.0, 62.0, local_l_mean[idx]);
+            if rwh > 1e-4 && lab[0] > dark_l + 4.0 {
                 let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
-                let l_excess = smoothstep(dark_l + 8.0, dark_l + 24.0, lab[0]);
-                let low_chroma = 1.0 - smoothstep(8.0, 18.0, chroma);
-                let w = interior_hair * in_dark_surround * l_excess * low_chroma * rwh;
-                if w > 1e-3 {
-                    // Keep 20% of original relative brightness so individual strands stay 3D & natural
-                    let target_l = dark_l + (lab[0] - dark_l) * 0.20;
-                    lab[0] = lab[0] + (target_l - lab[0]) * w;
-                    lab[1] = lab[1] + (dark_a - lab[1]) * w;
-                    lab[2] = lab[2] + (dark_b - lab[2]) * w;
-                    modified = true;
+                let low_chroma = 1.0 - smoothstep(10.0, 22.0, chroma);
+                if low_chroma > 1e-3 {
+                    // Minimum opposing-pair max luminance across 4 axes and 3 strand widths
+                    let mut bracket_l = 100.0f32;
+                    for &d in &radii {
+                        let d_diag = ((d as f32) * 0.7071).round().max(1.0) as isize;
+                        let p_h = sample_l(x - d, y).max(sample_l(x + d, y));
+                        let p_v = sample_l(x, y - d).max(sample_l(x, y + d));
+                        let p_d1 = sample_l(x - d_diag, y - d_diag)
+                            .max(sample_l(x + d_diag, y + d_diag));
+                        let p_d2 = sample_l(x - d_diag, y + d_diag)
+                            .max(sample_l(x + d_diag, y - d_diag));
+                        bracket_l = bracket_l.min(p_h).min(p_v).min(p_d1).min(p_d2);
+                    }
+
+                    let mask_gate = smoothstep(0.20, 0.55, hw);
+                    let dark_bracket = 1.0 - smoothstep(dark_l + 15.0, dark_l + 30.0, bracket_l);
+                    let ridge_excess = smoothstep(3.5, 13.0, lab[0] - bracket_l);
+                    let abs_excess = smoothstep(dark_l + 5.0, dark_l + 18.0, lab[0]);
+                    white_hair_w =
+                        mask_gate * dark_bracket * ridge_excess * abs_excess * low_chroma * rwh;
+                    if white_hair_w > 1e-3 {
+                        // Recolor to natural dark hair while keeping 10% relative strand texture
+                        let target_l = dark_l + (lab[0] - dark_l) * 0.10;
+                        lab[0] = lab[0] + (target_l - lab[0]) * white_hair_w;
+                        lab[1] = lab[1] + (dark_a - lab[1]) * white_hair_w;
+                        lab[2] = lab[2] + (dark_b - lab[2]) * white_hair_w;
+                        modified = true;
+                    }
                 }
             }
 
-            if gloss > 1e-4 {
+            if gloss > 1e-4 && white_hair_w < 0.25 {
                 let sheen = smoothstep(28.0, 52.0, lab[0]) * (1.0 - smoothstep(65.0, 82.0, lab[0]));
-                let lift = hw * sheen * gloss * 5.0;
+                let lift = smoothstep(0.50, 0.85, hw) * sheen * gloss * 4.0 * (1.0 - white_hair_w);
                 if lift > 1e-3 {
                     lab[0] = (lab[0] + lift).clamp(0.0, 95.0);
                     modified = true;
