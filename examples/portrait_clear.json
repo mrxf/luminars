@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "note": "Natural daylight portrait. Keep original facial shadows, neutralize local redness and use isolated spot repair before texture smoothing.",
+  "color": {
+    "exposure": 0.21,
+    "temp_offset": -140,
+    "tint": 0.012,
+    "contrast": 0.065,
+    "highlights": -0.32,
+    "shadows": 0.045,
+    "blacks": -0.055,
+    "vibrance": 0.035,
+    "hsl": {
+      "red": {
+        "hue": 3.0,
+        "saturation": -0.13,
+        "luminance": 0.025
+      },
+      "orange": {
+        "hue": -0.5,
+        "saturation": -0.065,
+        "luminance": 0.025
+      },
+      "yellow": {
+        "hue": 0.0,
+        "saturation": -0.22
+      }
+    },
+    "skin_tone": {
+      "luminance": 0.035,
+      "saturation": -0.025
+    }
+  },
+  "detail": {
+    "texture": -0.06,
+    "sharpening": {
+      "amount": 0.07,
+      "masking": 0.65
+    },
+    "denoise": {
+      "luminance": 0.06,
+      "color": 0.08
+    }
+  },
+  "retouch": {
+    "frequency_separation": {
+      "skin_evenness": 0.75,
+      "texture_preserve": 0.45,
+      "radius_ratio": 0.006
+    },
+    "auto_blemish_removal": {
+      "enabled": true,
+      "threshold": 0.18,
+      "strength": 0.94
+    }
+  },
+  "geometry": {
+    "crop": {
+      "x": 0.04,
+      "y": 0.01,
+      "width": 0.85,
+      "height": 0.9
+    }
+  }
+}

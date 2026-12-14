@@ -136,7 +136,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "apply_recipe",
-            "description": "Render a declarative Luminars Recipe JSON onto an image. Use preview_mode=true and side_by_side_compare=true for millisecond-scale iterative visual verification before setting preview_mode=false for full-resolution export.",
+            "description": "Render a declarative Luminars Recipe JSON onto an image. Use preview_mode=true and side_by_side_compare=true for aligned visual review. Check portrait_quality warnings, dark-feature lift and local contrast before export. No metrics means insufficient evidence, not a pass.",
             "inputSchema": serde_json::to_value(schema_for!(ApplyRequest)).unwrap()
         },
         {

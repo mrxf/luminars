@@ -50,7 +50,11 @@ fn end_to_end_inspect_apply_cache_and_batch() {
     let report = engine.inspect_image(&src).unwrap();
     assert_eq!(report.width, 240);
     assert_eq!(report.height, 240);
-    assert!(report.skin_coverage_ratio > 0.15, "expected skin coverage, got {}", report.skin_coverage_ratio);
+    assert!(
+        report.skin_coverage_ratio > 0.15,
+        "expected skin coverage, got {}",
+        report.skin_coverage_ratio
+    );
     assert!(report.skin_lab.is_some());
     assert!(!report.diagnostics.is_empty());
 
@@ -73,7 +77,15 @@ fn end_to_end_inspect_apply_cache_and_batch() {
         })
         .unwrap();
 
-    assert!(res.cache_hit, "apply_recipe after inspect_image should hit AssetCache");
+    assert!(
+        res.cache_hit,
+        "apply_recipe after inspect_image should hit AssetCache"
+    );
+    assert!(
+        res.portrait_quality
+            .as_ref()
+            .is_some_and(|q| q.skin_samples > 100)
+    );
     assert_eq!(res.width, 240 * 2 + 4);
     assert_eq!(res.height, 240);
     assert!(preview_out.is_file());
@@ -96,4 +108,40 @@ fn end_to_end_inspect_apply_cache_and_batch() {
     assert!(batch_dir.join("portrait_edited.png").is_file());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn comparison_applies_matching_crop_and_flip_to_both_sides() {
+    use luminars_core::{ImageDecoder, NormalizedRect};
+    let tmp = std::env::temp_dir().join(format!("luminars_crop_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let src = tmp.join("portrait.png");
+    let output = tmp.join("strip.png");
+    create_synthetic_portrait(&src);
+    let mut recipe = Recipe::default();
+    recipe.geometry.crop = Some(NormalizedRect {
+        x: 0.05,
+        y: 0.1,
+        width: 0.55,
+        height: 0.8,
+    });
+    recipe.geometry.flip_horizontal = true;
+    LuminarsEngine::with_defaults()
+        .apply_recipe(&ApplyRequest {
+            input_path: src,
+            output_path: output.clone(),
+            recipe,
+            preview_mode: false,
+            preview_max_edge: 1200,
+            side_by_side_compare: true,
+        })
+        .unwrap();
+    let strip = StandardImageIo.decode_path(&output).unwrap();
+    assert_eq!((strip.width, strip.height), (268, 192));
+    for row in strip.pixels.chunks_exact(268) {
+        for (left, right) in row[..132].iter().zip(&row[136..]) {
+            assert!((left[1] - right[1]).abs() < 0.01);
+        }
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
 }

@@ -88,3 +88,14 @@ luminars mcp
 2. 结合原图缩略图生成首版 `Recipe`，调用 `apply_recipe(..., preview_mode=true, side_by_side_compare=true)`（命中 `AssetCache`）；
 3. 观察前后对比图微调 `exposure` / `temp_offset` / `skin_evenness` / `texture_preserve`，重复第 2 步直至满意；
 4. 调用 `apply_recipe(..., preview_mode=false)` 导出单张全尺寸成片，或调用 `batch_export` 批量导出同组照片。
+
+### 人像修复与检查
+
+[自然光人像示例](../../examples/portrait_clear.json) 包含示例照片的裁剪框。处理其他照片时可删除 `geometry`。沿用 Recipe v1 和现有构建选项。
+
+- 先运行 `inspect` 确认 `vision_backend`。默认 `heuristic-lab-ycbcr-v2` 估计皮肤和暗部，无法准确标注每个器官。启用 `--features onnx` 并提供 `bisenet_face_parsing_512.onnx` 时，19 类分割结果会额外排除眉眼、眼镜、嘴唇和口腔。仅有 FaceMesh 时仍依赖颜色估计。
+- `auto_blemish_removal` 在源图上从瑕疵两侧的干净皮肤采样修补。它可以独立开启，缺少可靠样本时跳过。它适合孤立的小斑点，无法保证重建深痘坑或大片疤痕。CPU 与 GPU 共用这一步。
+- `skin_evenness` 控制色差均匀化和纹理处理的总强度。大范围明暗结构保留，细节亮度修正有上限。设为 0 可单独测试祛痘。调整曝光时请参考原始肤色，避免多项提亮叠加。
+- `apply --compare` 将相同的裁剪、旋转、翻转应用到两侧。CLI 和 MCP 的单张渲染响应包含可选 `portrait_quality`。它在编码前按最长边 512 像素的网格，对齐采样原图和成片，使用同一份原图肤色蒙版。皮肤样本不足、图像过小或发生人脸液化时省略此字段。
+- `skin_l_before/after` 是肤色平均 L*，`skin_p95_after` 是成片肤色 L* 的第 95 百分位。`local_contrast_before/after` 是皮肤及其内部边缘相对邻域均值的 L* 均方根差。`dark_feature_lift` 反映皮肤附近偏暗结构的平均 L* 变化，样本不足 12 个时为空。该值不代表精确识别的眼睛或鼻孔。
+- 若暗部平均上升超过 4 L*、明显的局部反差降低超过 20%、肤色均值上升超过 7 L* 或第 95 百分位超过 92，检查 `warnings`，再用相同构图核对眼睛、鼻翼、唇线与皮肤细节。阈值用于提醒，不能代替视觉验收。

@@ -114,7 +114,7 @@ pub fn postprocess_bisenet(
     proxy: &LinearImage,
 ) -> Result<BiSeNetMasks> {
     let hw = (out_w as usize) * (out_h as usize);
-    if num_classes < 2 || logits.len() < num_classes * hw {
+    if hw == 0 || (num_classes != 2 && num_classes < BISENET_NUM_CLASSES) || logits.len() < num_classes * hw {
         return Err(LuminarsError::Vision(format!(
             "unexpected BiSeNet logits shape: classes={num_classes}, out={out_w}x{out_h}, len={}",
             logits.len()
@@ -175,7 +175,10 @@ pub fn postprocess_bisenet(
                 let p_mouth = probs[CelebAClass::MouthInterior as usize];
 
                 // Commercial skin mask: face skin + nose + neck + gently attenuated ears
-                skin_raw[idx] = (p_skin + p_nose + p_neck + 0.5 * p_ears).clamp(0.0, 1.0);
+                let features = p_eyes + p_brows + p_lips + p_mouth
+                    + probs[CelebAClass::EyeGlasses as usize];
+                let keep = (1.0 - 2.0 * features).clamp(0.0, 1.0);
+                skin_raw[idx] = (p_skin + p_nose + p_neck + 0.5 * p_ears).clamp(0.0, 1.0) * keep;
                 eye_raw[idx] = p_eyes.clamp(0.0, 1.0);
                 teeth_raw[idx] = p_mouth.clamp(0.0, 1.0);
 
@@ -238,7 +241,11 @@ pub fn postprocess_bisenet(
     let guidance = proxy.to_luma_mask();
     let radius = ((proxy.short_edge() as f32 * 0.012).round() as usize).clamp(2, 12);
     let fine_radius = ((proxy.short_edge() as f32 * 0.006).round() as usize).clamp(1, 6);
-    let skin_mask = guided_filter(&guidance, &skin_buf, radius, 1.5e-3)?;
+    let mut skin_mask = guided_filter(&guidance, &skin_buf, radius, 1.5e-3)?;
+    // Keep high-confidence exclusions even if adjacent skin has the same luma.
+    for (sw, raw) in skin_mask.data.iter_mut().zip(&skin_buf.data) {
+        *sw = sw.min(*raw);
+    }
     let eye_mask = guided_filter(&guidance, &eye_buf, fine_radius, 1e-3)?;
     let teeth_mask = guided_filter(&guidance, &teeth_buf, fine_radius, 1e-3)?;
 
@@ -253,6 +260,32 @@ pub fn postprocess_bisenet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_exclusions_survive_equal_luminance_in_both_layouts() {
+        let proxy = LinearImage::new(16, 16).unwrap();
+        let classes = [
+            CelebAClass::LeftEye, CelebAClass::RightBrow, CelebAClass::UpperLip,
+            CelebAClass::LowerLip, CelebAClass::MouthInterior, CelebAClass::EyeGlasses,
+        ];
+        for layout in [TensorLayout::Nchw, TensorLayout::Nhwc] {
+            let mut logits = vec![-9.0; 256 * BISENET_NUM_CLASSES];
+            for i in 0usize..256 {
+                let class = match i.checked_sub(132).and_then(|j| classes.get(j)) {
+                    Some(c) => *c as usize,
+                    None => CelebAClass::Skin as usize,
+                };
+                let index = match layout {
+                    TensorLayout::Nchw => class * 256 + i,
+                    TensorLayout::Nhwc => i * BISENET_NUM_CLASSES + class,
+                };
+                logits[index] = 9.0;
+            }
+            let m = postprocess_bisenet(&logits, BISENET_NUM_CLASSES, 16, 16, layout, &proxy).unwrap();
+            assert!(m.skin_mask.data[0] > 0.99);
+            assert!(m.skin_mask.data[132..138].iter().all(|sw| *sw < 1e-5));
+        }
+    }
 
     #[test]
     fn bisenet_softmax_separates_skin_eyes_and_teeth() {

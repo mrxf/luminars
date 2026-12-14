@@ -527,7 +527,7 @@ pub struct DenoiseConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct RetouchPipeline {
-    /// Automatic isolated skin blemish attenuation / inpainting.
+    /// Repair isolated skin spots from surrounding clean skin independently of smoothing.
     pub auto_blemish_removal: BlemishRemovalConfig,
     /// Edge-preserving Frequency Separation skin smoothing (high-frequency pore preservation).
     pub frequency_separation: FrequencySeparationConfig,
@@ -560,7 +560,7 @@ impl Default for BlemishRemovalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct FrequencySeparationConfig {
-    /// Low-frequency skin tone & shading smoothing strength (`[0.0, 1.0]`).
+    /// Skin chroma and fine-detail smoothing strength, with base shading preserved (`[0.0, 1.0]`).
     pub skin_evenness: f32,
     /// Fraction of high-frequency skin pores/micro-texture preserved (`[0.0, 1.0]`, commercial default ~0.85).
     pub texture_preserve: f32,
