@@ -35,6 +35,24 @@ pub struct FaceSummary {
     pub anchors: Vec<NamedAnchor>,
 }
 
+impl FaceSummary {
+    /// Deterministic subject identifier derived from the face index (`face_0`, `face_1`, ...).
+    pub fn stable_subject_id(&self) -> String {
+        format!("face_{}", self.index)
+    }
+}
+
+/// Per-face quality and occlusion telemetry returned by `inspect_portrait`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct FaceQuality {
+    /// Overall face detection / landmark confidence in `[0.0, 1.0]`.
+    pub landmark_confidence: f32,
+    /// Estimated skin parsing coverage inside the face ROI in `[0.0, 1.0]`.
+    pub parsing_coverage: f32,
+    /// Estimated yaw/pitch severity in `[0.0, 1.0]` (`0.0` = frontal, `1.0` = steep profile).
+    pub pose_extremity: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NamedAnchor {
     pub name: String,

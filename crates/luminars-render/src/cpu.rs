@@ -25,9 +25,11 @@ use luminars_core::color::{
 };
 use luminars_core::{
     ColorGrading, ColorPipeline, DetailPipeline, EffectsPipeline, FaceSummary, GeometryPipeline,
-    HslMixer, LinearImage, LiquifyPipeline, Lut3D, MaskBuffer, Recipe, Result,
+    HslMixer, LinearImage, LiquifyPipeline, Lut3D, MaskBuffer, Recipe, Result, RetouchPipeline,
 };
-use luminars_vision::{guided_filter, guided_filter_upsample};
+use luminars_vision::{
+    MaskKind, PortraitAnalysis, guided_filter, guided_filter_upsample, subtract_mask, union_masks,
+};
 use rayon::prelude::*;
 
 #[derive(Debug, Default, Clone)]
@@ -95,6 +97,23 @@ impl RenderBackend for CpuBackend {
         let needs_tiling = img.width > input.options.max_tile_size
             || img.height > input.options.max_tile_size;
 
+        // Build feature-protected global skin mask when portrait.protect_features is enabled
+        let protected_global_skin: Option<MaskBuffer> = input.analysis.map(|a| {
+            if !input.recipe.portrait.protect_features {
+                return a.skin_mask.clone();
+            }
+            let protect = match (&a.eye_mask, &a.teeth_mask) {
+                (Some(e), Some(t)) => Some(union_masks(e, t)),
+                (Some(e), None) => Some(e.clone()),
+                (None, Some(t)) => Some(t.clone()),
+                (None, None) => None,
+            };
+            match protect {
+                Some(p) => subtract_mask(&a.skin_mask, &p, 1.0),
+                None => a.skin_mask.clone(),
+            }
+        });
+
         let mut frame = if needs_tiling {
             let halo = radii.required_halo(input.recipe);
             let tiles = plan_tiles(img.width, img.height, input.options.max_tile_size, halo);
@@ -103,7 +122,7 @@ impl RenderBackend for CpuBackend {
             for tile in tiles {
                 let patch = img.extract_region(tile.src_x, tile.src_y, tile.src_w, tile.src_h)?;
                 let skin_patch = extract_upsampled_mask_for_tile(
-                    input.analysis.map(|a| &a.skin_mask),
+                    protected_global_skin.as_ref(),
                     img.width,
                     img.height,
                     &patch,
@@ -168,8 +187,8 @@ impl RenderBackend for CpuBackend {
             }
             dst
         } else {
-            let skin_mask = match input.analysis {
-                Some(a) => Some(guided_filter_upsample(&a.skin_mask, img, 0.015, 2e-3)?),
+            let skin_mask = match protected_global_skin.as_ref() {
+                Some(m) => Some(guided_filter_upsample(m, img, 0.015, 2e-3)?),
                 None => None,
             };
             let blemish_mask = match input.analysis.and_then(|a| a.blemish_mask.as_ref()) {
@@ -202,12 +221,113 @@ impl RenderBackend for CpuBackend {
             render_patch(img, input.recipe, &masks, input.lut, &baked_curve, radii)?
         };
 
-        // Stage 3: Inverse-warp geometric liquify (runs on whole frame with smooth falloff)
-        if !input.recipe.liquify.is_noop()
-            && let Some(analysis) = input.analysis
+        // Stage 2c: Per-subject portrait retouch overrides (multi-person isolation)
+        if let Some(analysis) = input.analysis
+            && input.recipe.portrait.has_subject_overrides()
             && !analysis.faces.is_empty()
         {
-            frame = apply_liquify(&frame, &input.recipe.liquify, &analysis.faces)?;
+            let pa = PortraitAnalysis::from_vision_analysis("render", analysis);
+            for subj in &input.recipe.portrait.subjects {
+                let Some(subj_retouch) = subj.effective_retouch() else {
+                    continue;
+                };
+                if pa.subject(&subj.subject_id).is_none() {
+                    continue;
+                }
+                let prot_strength = if input.recipe.portrait.protect_features {
+                    subj.feature_protect
+                } else {
+                    0.0
+                };
+                let subj_skin = pa
+                    .masks
+                    .effective_skin_mask(Some(&subj.subject_id), prot_strength)
+                    .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                    .transpose()?;
+                let subj_blemish = pa
+                    .masks
+                    .for_subject(&subj.subject_id, MaskKind::Blemish)
+                    .map(|m| m.resize_bilinear(frame.width, frame.height))
+                    .transpose()?;
+                let subj_eye = if subj_retouch.eye_brighten > 1e-4 {
+                    pa.masks
+                        .for_subject(&subj.subject_id, MaskKind::Eyes)
+                        .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                        .transpose()?
+                } else {
+                    None
+                };
+                let subj_teeth = if subj_retouch.teeth_whiten > 1e-4 {
+                    pa.masks
+                        .for_subject(&subj.subject_id, MaskKind::Teeth)
+                        .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                        .transpose()?
+                } else {
+                    None
+                };
+
+                let fs_radius = ((frame.short_edge() as f32
+                    * subj_retouch.frequency_separation.radius_ratio)
+                    .round() as usize)
+                    .clamp(2, 64);
+                let blemish_active =
+                    subj_retouch.auto_blemish_removal.enabled && subj_blemish.is_some();
+                if subj_retouch.frequency_separation.skin_evenness > 1e-4 || blemish_active {
+                    frame = apply_frequency_separation_params(
+                        &frame,
+                        &subj_retouch,
+                        subj_skin.as_ref(),
+                        subj_blemish.as_ref(),
+                        fs_radius,
+                    )?;
+                }
+                let eye_active = subj_retouch.eye_brighten > 1e-4 && subj_eye.is_some();
+                let teeth_active = subj_retouch.teeth_whiten > 1e-4 && subj_teeth.is_some();
+                if eye_active || teeth_active {
+                    let subj_masks = PatchMasks {
+                        skin: subj_skin.as_ref(),
+                        blemish: subj_blemish.as_ref(),
+                        eye: subj_eye.as_ref(),
+                        teeth: subj_teeth.as_ref(),
+                    };
+                    frame = apply_localized_feature_retouch_params(
+                        &frame,
+                        &subj_retouch,
+                        &subj_masks,
+                    )?;
+                }
+            }
+        }
+
+        // Stage 3: Unified inverse-warp geometric liquify (global + per-subject overrides)
+        if let Some(analysis) = input.analysis
+            && !analysis.faces.is_empty()
+        {
+            let mut per_face_liquify: Vec<(&FaceSummary, LiquifyPipeline)> = Vec::new();
+            for face in &analysis.faces {
+                let sid = face.stable_subject_id();
+                if let Some(subj_liq) = input
+                    .recipe
+                    .portrait
+                    .subject(&sid)
+                    .and_then(|s| s.effective_liquify())
+                {
+                    if !subj_liq.is_noop() {
+                        per_face_liquify.push((face, subj_liq));
+                    }
+                } else if !input.recipe.liquify.is_noop()
+                    && input
+                        .recipe
+                        .liquify
+                        .target_face_index
+                        .is_none_or(|idx| idx == face.index)
+                {
+                    per_face_liquify.push((face, input.recipe.liquify.clone()));
+                }
+            }
+            if !per_face_liquify.is_empty() {
+                frame = apply_liquify_per_face(&frame, &per_face_liquify)?;
+            }
         }
 
         // Stage 4: Geometry & Framing (rotate90, flip, straighten w/ auto-crop, normalized crop)
@@ -727,6 +847,16 @@ fn apply_frequency_separation(
     blemish_mask: Option<&MaskBuffer>,
     radius: usize,
 ) -> Result<LinearImage> {
+    apply_frequency_separation_params(src, &recipe.retouch, skin_mask, blemish_mask, radius)
+}
+
+fn apply_frequency_separation_params(
+    src: &LinearImage,
+    retouch: &RetouchPipeline,
+    skin_mask: Option<&MaskBuffer>,
+    blemish_mask: Option<&MaskBuffer>,
+    radius: usize,
+) -> Result<LinearImage> {
     let w = src.width;
     let h = src.height;
     let n = (w as usize) * (h as usize);
@@ -739,9 +869,9 @@ fn apply_frequency_separation(
     let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.04)?;
     let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.04)?;
 
-    let evenness = recipe.retouch.frequency_separation.skin_evenness;
-    let tex_preserve = recipe.retouch.frequency_separation.texture_preserve;
-    let blemish_cfg = &recipe.retouch.auto_blemish_removal;
+    let evenness = retouch.frequency_separation.skin_evenness;
+    let tex_preserve = retouch.frequency_separation.texture_preserve;
+    let blemish_cfg = &retouch.auto_blemish_removal;
 
     let pixels: Vec<[f32; 4]> = (0..n)
         .into_par_iter()
@@ -795,8 +925,16 @@ fn apply_localized_feature_retouch(
     recipe: &Recipe,
     masks: &PatchMasks<'_>,
 ) -> Result<LinearImage> {
-    let eye_strength = recipe.retouch.eye_brighten;
-    let teeth_strength = recipe.retouch.teeth_whiten;
+    apply_localized_feature_retouch_params(src, &recipe.retouch, masks)
+}
+
+fn apply_localized_feature_retouch_params(
+    src: &LinearImage,
+    retouch: &RetouchPipeline,
+    masks: &PatchMasks<'_>,
+) -> Result<LinearImage> {
+    let eye_strength = retouch.eye_brighten;
+    let teeth_strength = retouch.teeth_whiten;
 
     let pixels: Vec<[f32; 4]> = src
         .pixels
@@ -867,17 +1005,13 @@ fn find_anchor(face: &FaceSummary, name: &str, fallback: [f32; 2]) -> [f32; 2] {
         .unwrap_or(fallback)
 }
 
-/// Stage 3: Smooth inverse-warp liquify driven by canonical FaceMesh anchors.
-fn apply_liquify(
+/// Stage 3: Smooth inverse-warp liquify driven by canonical FaceMesh anchors,
+/// supporting independent per-face [`LiquifyPipeline`] settings in a single resampling pass.
+fn apply_liquify_per_face(
     src: &LinearImage,
-    liquify: &LiquifyPipeline,
-    faces: &[FaceSummary],
+    per_face: &[(&FaceSummary, LiquifyPipeline)],
 ) -> Result<LinearImage> {
-    let target_faces: Vec<&FaceSummary> = match liquify.target_face_index {
-        Some(idx) => faces.iter().filter(|f| f.index == idx).collect(),
-        None => faces.iter().collect(),
-    };
-    if target_faces.is_empty() {
+    if per_face.is_empty() {
         return Ok(src.clone());
     }
 
@@ -892,11 +1026,12 @@ fn apply_liquify(
         eye_right: [f32; 2],
         nose_left: [f32; 2],
         nose_right: [f32; 2],
+        liquify: LiquifyPipeline,
     }
 
-    let prepared: Vec<FaceWarpAnchors> = target_faces
+    let prepared: Vec<FaceWarpAnchors> = per_face
         .iter()
-        .map(|face| {
+        .map(|(face, liq)| {
             let cx = face.bbox.x + face.bbox.width * 0.5;
             let fw = face.bbox.width.max(1e-4);
             let fh = face.bbox.height.max(1e-4);
@@ -913,6 +1048,7 @@ fn apply_liquify(
                 eye_right: find_anchor(face, "right_eye_center", [cx + fw * 0.20, y0 + fh * 0.38]),
                 nose_left: find_anchor(face, "nose_left_wing", [cx - fw * 0.11, y0 + fh * 0.58]),
                 nose_right: find_anchor(face, "nose_right_wing", [cx + fw * 0.11, y0 + fh * 0.58]),
+                liquify: liq.clone(),
             }
         })
         .collect();
@@ -933,6 +1069,7 @@ fn apply_liquify(
                 for face in faces_ref {
                     let fw = face.fw;
                     let fh = face.fh;
+                    let liquify = &face.liquify;
 
                     if liquify.jawline_slim.abs() > 1e-4 {
                         let rad_x = fw * 0.32;
@@ -1387,5 +1524,109 @@ mod tests {
         assert!((out.pixels[0][0] - img.pixels[0][0]).abs() < 1e-3);
         let idx = 20 * 32 + 10;
         assert!((out.pixels[idx][0] - img.pixels[idx][0]).abs() > 0.01);
+    }
+
+    #[test]
+    fn multi_face_subject_override_isolates_retouch_and_liquify() {
+        let mut img = LinearImage::new(64, 64).unwrap();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                // Smooth horizontal gradient + texture so both retouch and liquify are measurable
+                let v = 0.25 + 0.35 * (x as f32 / 64.0) + if (x + y) % 2 == 0 { 0.04 } else { 0.0 };
+                img.pixels[(y * 64 + x) as usize] = [v, v * 0.85, v * 0.72, 1.0];
+            }
+        }
+
+        let mut eye_mask = MaskBuffer::filled(64, 64, 0.0).unwrap();
+        // Eyes on both faces: left face (x: 12..18, y: 26..30), right face (x: 46..52, y: 26..30)
+        for y in 26..30 {
+            for x in 12..18 {
+                eye_mask.data[(y * 64 + x) as usize] = 1.0;
+            }
+            for x in 46..52 {
+                eye_mask.data[(y * 64 + x) as usize] = 1.0;
+            }
+        }
+
+        let face0 = FaceSummary {
+            index: 0,
+            confidence: 0.96,
+            bbox: luminars_core::NormalizedRect {
+                x: 0.08,
+                y: 0.2,
+                width: 0.3,
+                height: 0.5,
+            },
+            area_ratio: 0.15,
+            pose_deg: Some([0.0, 0.0, 0.0]),
+            anchors: Vec::new(),
+        };
+        let face1 = FaceSummary {
+            index: 1,
+            confidence: 0.94,
+            bbox: luminars_core::NormalizedRect {
+                x: 0.62,
+                y: 0.2,
+                width: 0.3,
+                height: 0.5,
+            },
+            area_ratio: 0.15,
+            pose_deg: Some([0.0, 0.0, 0.0]),
+            anchors: Vec::new(),
+        };
+
+        let analysis = luminars_vision::VisionAnalysis {
+            backend_name: "test-multi".into(),
+            skin_mask: MaskBuffer::filled(64, 64, 1.0).unwrap(),
+            eye_mask: Some(eye_mask),
+            teeth_mask: None,
+            blemish_mask: None,
+            blemish_count: 0,
+            faces: vec![face0, face1],
+        };
+
+        let mut recipe = Recipe::default();
+        recipe.portrait.subjects.push(luminars_core::SubjectPortraitRecipe {
+            subject_id: "face_0".into(),
+            enabled: true,
+            strength_scale: 1.0,
+            feature_protect: 1.0,
+            retouch: Some(RetouchPipeline {
+                eye_brighten: 0.9,
+                ..Default::default()
+            }),
+            liquify: Some(LiquifyPipeline {
+                jawline_slim: 0.7,
+                ..Default::default()
+            }),
+        });
+
+        let out = CpuBackend
+            .render(&RenderInput {
+                image: &img,
+                recipe: &recipe,
+                analysis: Some(&analysis),
+                lut: None,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        // face_0 eye should be noticeably brightened
+        let f0_eye = 28 * 64 + 15;
+        assert!(
+            out.pixels[f0_eye][0] > img.pixels[f0_eye][0] + 0.03,
+            "face_0 eye should brighten: before={} after={}",
+            img.pixels[f0_eye][0],
+            out.pixels[f0_eye][0]
+        );
+
+        // face_1 eye must remain unchanged
+        let f1_eye = 28 * 64 + 49;
+        assert!(
+            (out.pixels[f1_eye][0] - img.pixels[f1_eye][0]).abs() < 1e-3,
+            "face_1 eye should stay untouched: before={} after={}",
+            img.pixels[f1_eye][0],
+            out.pixels[f1_eye][0]
+        );
     }
 }

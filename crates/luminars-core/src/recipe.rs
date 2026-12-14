@@ -29,6 +29,9 @@ pub struct Recipe {
     pub retouch: RetouchPipeline,
     /// Semantic facial geometry warping (applied via smooth inverse displacement field).
     pub liquify: LiquifyPipeline,
+    /// Subject-level portrait overrides & feature protection (multi-person retouching).
+    #[serde(default)]
+    pub portrait: PortraitPipeline,
     /// Framing & transform: crop, horizon straightening, 90-degree rotation, and flips.
     pub geometry: GeometryPipeline,
     /// Post-crop optical/film effects: vignette and deterministic film grain.
@@ -46,6 +49,7 @@ impl Default for Recipe {
             detail: DetailPipeline::default(),
             retouch: RetouchPipeline::default(),
             liquify: LiquifyPipeline::default(),
+            portrait: PortraitPipeline::default(),
             geometry: GeometryPipeline::default(),
             effects: EffectsPipeline::default(),
             output: OutputOptions::default(),
@@ -173,46 +177,35 @@ impl Recipe {
         check("detail.denoise.color", d.denoise.color, 0.0, 1.0)?;
 
         // ---- Retouch Pipeline ----
-        let r = &self.retouch;
-        check(
-            "retouch.auto_blemish_removal.threshold",
-            r.auto_blemish_removal.threshold,
-            0.0,
-            1.0,
-        )?;
-        check(
-            "retouch.auto_blemish_removal.strength",
-            r.auto_blemish_removal.strength,
-            0.0,
-            1.0,
-        )?;
-        check(
-            "retouch.frequency_separation.skin_evenness",
-            r.frequency_separation.skin_evenness,
-            0.0,
-            1.0,
-        )?;
-        check(
-            "retouch.frequency_separation.texture_preserve",
-            r.frequency_separation.texture_preserve,
-            0.0,
-            1.0,
-        )?;
-        check(
-            "retouch.frequency_separation.radius_ratio",
-            r.frequency_separation.radius_ratio,
-            0.002,
-            0.05,
-        )?;
-        check("retouch.eye_brighten", r.eye_brighten, 0.0, 1.0)?;
-        check("retouch.teeth_whiten", r.teeth_whiten, 0.0, 1.0)?;
+        validate_retouch("retouch", &self.retouch, &check)?;
 
         // ---- Liquify Pipeline ----
-        let l = &self.liquify;
-        check("liquify.jawline_slim", l.jawline_slim, -1.0, 1.0)?;
-        check("liquify.cheekbone_reduce", l.cheekbone_reduce, -1.0, 1.0)?;
-        check("liquify.eye_enlarge", l.eye_enlarge, -0.5, 1.0)?;
-        check("liquify.nose_slim", l.nose_slim, -0.5, 1.0)?;
+        validate_liquify("liquify", &self.liquify, &check)?;
+
+        // ---- Portrait (Subject-Level) Pipeline ----
+        let mut seen_subjects = std::collections::HashSet::new();
+        for (i, subj) in self.portrait.subjects.iter().enumerate() {
+            let prefix = format!("portrait.subjects[{i}]");
+            if subj.subject_id.trim().is_empty() {
+                return Err(LuminarsError::InvalidRecipe(format!(
+                    "{prefix}.subject_id must not be empty"
+                )));
+            }
+            if !seen_subjects.insert(subj.subject_id.as_str()) {
+                return Err(LuminarsError::InvalidRecipe(format!(
+                    "duplicate portrait subject_id '{}'",
+                    subj.subject_id
+                )));
+            }
+            check(&format!("{prefix}.strength_scale"), subj.strength_scale, 0.0, 2.0)?;
+            check(&format!("{prefix}.feature_protect"), subj.feature_protect, 0.0, 1.0)?;
+            if let Some(ref ret) = subj.retouch {
+                validate_retouch(&format!("{prefix}.retouch"), ret, &check)?;
+            }
+            if let Some(ref liq) = subj.liquify {
+                validate_liquify(&format!("{prefix}.liquify"), liq, &check)?;
+            }
+        }
 
         // ---- Geometry Pipeline ----
         let g = &self.geometry;
@@ -602,6 +595,171 @@ impl LiquifyPipeline {
             && self.eye_enlarge.abs() < 1e-4
             && self.nose_slim.abs() < 1e-4
     }
+
+    /// Return a scaled copy of this liquify configuration clamped to valid parameter ranges.
+    pub fn scaled(&self, scale: f32) -> Self {
+        Self {
+            target_face_index: self.target_face_index,
+            jawline_slim: (self.jawline_slim * scale).clamp(-1.0, 1.0),
+            cheekbone_reduce: (self.cheekbone_reduce * scale).clamp(-1.0, 1.0),
+            eye_enlarge: (self.eye_enlarge * scale).clamp(-0.5, 1.0),
+            nose_slim: (self.nose_slim * scale).clamp(-0.5, 1.0),
+        }
+    }
+}
+
+/// Subject-level portrait retouching & feature protection controls.
+///
+/// Backward-compatible with v1 recipes: when `subjects` is empty, global `retouch` and
+/// `liquify` apply across the frame as before, while `protect_features` keeps eyes/teeth
+/// isolated from skin smoothing when semantic masks are available.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct PortraitPipeline {
+    /// Protect eyes, brows, lips, teeth, and hair from skin smoothing/tone adjustments (default: `true`).
+    pub protect_features: bool,
+    /// Per-subject portrait retouching and liquify overrides keyed by stable `subject_id` (e.g. `"face_0"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<SubjectPortraitRecipe>,
+}
+
+impl Default for PortraitPipeline {
+    fn default() -> Self {
+        Self {
+            protect_features: true,
+            subjects: Vec::new(),
+        }
+    }
+}
+
+impl PortraitPipeline {
+    pub fn has_subject_overrides(&self) -> bool {
+        self.subjects
+            .iter()
+            .any(|s| s.enabled && (s.retouch.is_some() || s.liquify.is_some()))
+    }
+
+    pub fn subject(&self, subject_id: &str) -> Option<&SubjectPortraitRecipe> {
+        self.subjects.iter().find(|s| s.subject_id == subject_id)
+    }
+
+    pub fn subject_mut(&mut self, subject_id: &str) -> Option<&mut SubjectPortraitRecipe> {
+        self.subjects.iter_mut().find(|s| s.subject_id == subject_id)
+    }
+}
+
+/// Per-subject portrait retouch & geometry override for multi-person photos.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct SubjectPortraitRecipe {
+    /// Stable subject identifier returned by `inspect_portrait` (e.g. `"face_0"`, `"face_1"`).
+    pub subject_id: String,
+    /// Master enable switch for this subject's overrides.
+    pub enabled: bool,
+    /// Global intensity multiplier applied to this subject's retouch & liquify (`[0.0, 2.0]`, default `1.0`).
+    pub strength_scale: f32,
+    /// Protection strength for this subject's eyes/lips/teeth during skin smoothing (`[0.0, 1.0]`, default `1.0`).
+    pub feature_protect: f32,
+    /// Optional subject-specific retouching parameters (skin, blemish, eye, teeth).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retouch: Option<RetouchPipeline>,
+    /// Optional subject-specific facial liquify parameters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liquify: Option<LiquifyPipeline>,
+}
+
+impl Default for SubjectPortraitRecipe {
+    fn default() -> Self {
+        Self {
+            subject_id: String::new(),
+            enabled: true,
+            strength_scale: 1.0,
+            feature_protect: 1.0,
+            retouch: None,
+            liquify: None,
+        }
+    }
+}
+
+impl SubjectPortraitRecipe {
+    /// Compute the effective retouch pipeline for this subject after applying `strength_scale`.
+    pub fn effective_retouch(&self) -> Option<RetouchPipeline> {
+        if !self.enabled {
+            return None;
+        }
+        let mut r = self.retouch.clone()?;
+        let s = self.strength_scale;
+        r.frequency_separation.skin_evenness =
+            (r.frequency_separation.skin_evenness * s).clamp(0.0, 1.0);
+        r.auto_blemish_removal.strength =
+            (r.auto_blemish_removal.strength * s).clamp(0.0, 1.0);
+        r.eye_brighten = (r.eye_brighten * s).clamp(0.0, 1.0);
+        r.teeth_whiten = (r.teeth_whiten * s).clamp(0.0, 1.0);
+        Some(r)
+    }
+
+    /// Compute the effective liquify pipeline for this subject after applying `strength_scale`.
+    pub fn effective_liquify(&self) -> Option<LiquifyPipeline> {
+        if !self.enabled {
+            return None;
+        }
+        self.liquify.as_ref().map(|l| l.scaled(self.strength_scale))
+    }
+}
+
+fn validate_retouch<F>(prefix: &str, r: &RetouchPipeline, check: &F) -> Result<()>
+where
+    F: Fn(&str, f32, f32, f32) -> Result<()>,
+{
+    check(
+        &format!("{prefix}.auto_blemish_removal.threshold"),
+        r.auto_blemish_removal.threshold,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.auto_blemish_removal.strength"),
+        r.auto_blemish_removal.strength,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.frequency_separation.skin_evenness"),
+        r.frequency_separation.skin_evenness,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.frequency_separation.texture_preserve"),
+        r.frequency_separation.texture_preserve,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.frequency_separation.radius_ratio"),
+        r.frequency_separation.radius_ratio,
+        0.002,
+        0.05,
+    )?;
+    check(&format!("{prefix}.eye_brighten"), r.eye_brighten, 0.0, 1.0)?;
+    check(&format!("{prefix}.teeth_whiten"), r.teeth_whiten, 0.0, 1.0)?;
+    Ok(())
+}
+
+fn validate_liquify<F>(prefix: &str, l: &LiquifyPipeline, check: &F) -> Result<()>
+where
+    F: Fn(&str, f32, f32, f32) -> Result<()>,
+{
+    check(&format!("{prefix}.jawline_slim"), l.jawline_slim, -1.0, 1.0)?;
+    check(
+        &format!("{prefix}.cheekbone_reduce"),
+        l.cheekbone_reduce,
+        -1.0,
+        1.0,
+    )?;
+    check(&format!("{prefix}.eye_enlarge"), l.eye_enlarge, -0.5, 1.0)?;
+    check(&format!("{prefix}.nose_slim"), l.nose_slim, -0.5, 1.0)?;
+    Ok(())
 }
 
 /// Framing & geometric transform controls (applied after semantic liquify, before post-crop effects).
@@ -756,5 +914,38 @@ mod tests {
             height: 0.5,
         });
         assert!(recipe.validate().is_err());
+    }
+
+    #[test]
+    fn subject_portrait_recipe_validates_and_rejects_duplicates() {
+        let mut recipe = Recipe::default();
+        recipe.portrait.subjects.push(SubjectPortraitRecipe {
+            subject_id: "face_0".into(),
+            enabled: true,
+            strength_scale: 1.2,
+            feature_protect: 0.9,
+            retouch: Some(RetouchPipeline {
+                eye_brighten: 0.4,
+                ..Default::default()
+            }),
+            liquify: None,
+        });
+        recipe.validate().unwrap();
+
+        // Duplicate subject_id must fail validation
+        recipe.portrait.subjects.push(SubjectPortraitRecipe {
+            subject_id: "face_0".into(),
+            ..Default::default()
+        });
+        assert!(recipe.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_v1_json_without_portrait_field_deserializes_cleanly() {
+        let legacy = r#"{"schema_version":1,"color":{"exposure":0.25}}"#;
+        let parsed: Recipe = serde_json::from_str(legacy).unwrap();
+        parsed.validate().unwrap();
+        assert!(parsed.portrait.protect_features);
+        assert!(parsed.portrait.subjects.is_empty());
     }
 }

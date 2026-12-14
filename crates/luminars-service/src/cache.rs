@@ -6,7 +6,7 @@
 //! redundant 60MP disk decode and neural-network inference on every tweak.
 
 use luminars_core::{ImageInspection, LinearImage, LuminarsError, Result};
-use luminars_vision::VisionAnalysis;
+use luminars_vision::{PortraitAnalysis, VisionAnalysis};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -40,13 +40,14 @@ impl FileFingerprint {
     }
 }
 
-/// Cached proxy image, semantic vision analysis, and inspection summary for one source file.
+/// Cached proxy image, semantic vision analysis, portrait analysis, and inspection summary for one source file.
 #[derive(Debug, Clone)]
 pub struct CachedAsset {
     pub full_width: u32,
     pub full_height: u32,
     pub preview_image: Arc<LinearImage>,
     pub analysis: Arc<VisionAnalysis>,
+    pub portrait: Arc<PortraitAnalysis>,
     pub inspection: ImageInspection,
 }
 

@@ -4,7 +4,9 @@
 //! so repeated `apply_recipe` preview iterations hit the in-memory `AssetCache`.
 
 use luminars_core::Recipe;
-use luminars_service::{ApplyRequest, BatchExportRequest, LuminarsEngine};
+use luminars_service::{
+    ApplyRequest, BatchExportRequest, LuminarsEngine, PortraitEditRequest, RollbackRequest,
+};
 use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -157,7 +159,38 @@ fn tool_definitions() -> Value {
         {
             "name": "list_models",
             "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local BiSeNet/FaceMesh model availability & SHA256 status.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "inspect_portrait",
+            "description": "Run or retrieve cached subject-level portrait analysis for an image. Returns stable subject_ids (face_0, face_1, ...), face bboxes, quality metrics, per-subject and global capabilities, missing capabilities, and current session recipe/revision without mutating state.",
+            "inputSchema": serde_json::to_value(schema_for!(InspectArgs)).unwrap(),
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "preview_portrait_edit",
+            "description": "Preview a subject-level or global portrait edit without committing a session revision. Returns structured diff (changed_subjects, changed_paths), warnings, and preview artifact path.",
+            "inputSchema": serde_json::to_value(schema_for!(PortraitEditRequest)).unwrap(),
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "apply_portrait_edit",
+            "description": "Commit a subject-level or global portrait edit as a transactional revision snapshot. Supports merging per-subject overrides by subject_id and returns a rollback.snapshot_id for safe undo.",
+            "inputSchema": serde_json::to_value(schema_for!(PortraitEditRequest)).unwrap(),
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "rollback_portrait_edit",
+            "description": "Restore an image's session recipe to a previous revision_id (or 'initial') and optionally re-render the restored state.",
+            "inputSchema": serde_json::to_value(schema_for!(RollbackRequest)).unwrap(),
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "list_portrait_history",
+            "description": "List all committed portrait edit revision snapshots for an image in chronological order.",
+            "inputSchema": serde_json::to_value(schema_for!(InspectArgs)).unwrap(),
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }
     ])
 }
@@ -203,6 +236,44 @@ fn handle_tool_call(engine: &LuminarsEngine, id: Value, params: Value) -> JsonRp
                     .map_err(|e| e.to_string())
             }),
         "list_models" => serde_json::to_value(engine.model_status()).map_err(|e| e.to_string()),
+        "inspect_portrait" => serde_json::from_value::<InspectArgs>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .inspect_portrait(&a.image_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|rep| serde_json::to_value(rep).map_err(|e| e.to_string()))
+            }),
+        "preview_portrait_edit" => serde_json::from_value::<PortraitEditRequest>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .preview_portrait_edit(&a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }),
+        "apply_portrait_edit" => serde_json::from_value::<PortraitEditRequest>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .apply_portrait_edit(&a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }),
+        "rollback_portrait_edit" => serde_json::from_value::<RollbackRequest>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .rollback_portrait_edit(&a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }),
+        "list_portrait_history" => serde_json::from_value::<InspectArgs>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                serde_json::to_value(engine.list_portrait_history(&a.image_path))
+                    .map_err(|e| e.to_string())
+            }),
         other => return err_resp(id, -32602, format!("Unknown tool: {other}")),
     };
 

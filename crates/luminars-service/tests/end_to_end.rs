@@ -1,5 +1,11 @@
-use luminars_core::{ImageEncoder, LinearImage, OutputFormat, Recipe, StandardImageIo};
-use luminars_service::{ApplyRequest, BatchExportRequest, LuminarsEngine};
+use luminars_core::{
+    ImageEncoder, LinearImage, OutputFormat, Recipe, RetouchPipeline, StandardImageIo,
+    SubjectPortraitRecipe,
+};
+use luminars_service::{
+    ApplyRequest, BatchExportRequest, INITIAL_REVISION_ID, LuminarsEngine, PortraitEditRequest,
+    RollbackRequest,
+};
 use std::path::PathBuf;
 
 fn create_synthetic_portrait(path: &PathBuf) {
@@ -94,6 +100,129 @@ fn end_to_end_inspect_apply_cache_and_batch() {
     assert_eq!(batch.succeeded, 1);
     assert_eq!(batch.failed, 0);
     assert!(batch_dir.join("portrait_edited.png").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn end_to_end_portrait_inspect_preview_apply_and_rollback() {
+    let tmp = std::env::temp_dir().join(format!("luminars_p0_e2e_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src = tmp.join("portrait_p0.png");
+    create_synthetic_portrait(&src);
+
+    let engine = LuminarsEngine::with_defaults();
+
+    // 1. inspect_portrait populates PortraitAnalysis and reports initial revision
+    let inspect = engine.inspect_portrait(&src).unwrap();
+    assert!(inspect.analysis_id.starts_with("pa_"));
+    assert_eq!(inspect.current_revision_id, INITIAL_REVISION_ID);
+    assert!(!inspect.global_capabilities.is_empty());
+
+    // 2. preview_portrait_edit hits cache and does NOT mutate revision history
+    let preview_out = tmp.join("p0_preview.jpg");
+    let preview = engine
+        .preview_portrait_edit(&PortraitEditRequest {
+            input_path: src.clone(),
+            output_path: preview_out.clone(),
+            recipe: None,
+            subject_overrides: vec![SubjectPortraitRecipe {
+                subject_id: "face_0".into(),
+                enabled: true,
+                strength_scale: 1.0,
+                feature_protect: 1.0,
+                retouch: Some(RetouchPipeline {
+                    eye_brighten: 0.35,
+                    ..Default::default()
+                }),
+                liquify: None,
+            }],
+            protect_features: Some(true),
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: false,
+        })
+        .unwrap();
+    assert_eq!(preview.status, "previewed");
+    assert!(preview.cache_hit);
+    assert!(!preview.rollback.available);
+    assert_eq!(preview.changed_subjects, vec!["face_0".to_string()]);
+    assert!(engine.list_portrait_history(&src).is_empty());
+    assert!(preview_out.is_file());
+
+    // 3. apply_portrait_edit commits rev_0001 with rollback snapshot pointing to "initial"
+    let apply1_out = tmp.join("p0_apply1.jpg");
+    let apply1 = engine
+        .apply_portrait_edit(&PortraitEditRequest {
+            input_path: src.clone(),
+            output_path: apply1_out.clone(),
+            recipe: None,
+            subject_overrides: vec![SubjectPortraitRecipe {
+                subject_id: "face_0".into(),
+                enabled: true,
+                strength_scale: 1.0,
+                feature_protect: 1.0,
+                retouch: Some(RetouchPipeline {
+                    eye_brighten: 0.4,
+                    ..Default::default()
+                }),
+                liquify: None,
+            }],
+            protect_features: None,
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: false,
+        })
+        .unwrap();
+    assert_eq!(apply1.status, "applied");
+    assert_eq!(apply1.revision_id, "rev_0001");
+    assert!(apply1.rollback.available);
+    assert_eq!(apply1.rollback.snapshot_id, INITIAL_REVISION_ID);
+
+    // 4. apply_portrait_edit again commits rev_0002 with rollback snapshot pointing to rev_0001
+    let mut r2 = engine.inspect_portrait(&src).unwrap().current_recipe;
+    r2.color.exposure = 0.3;
+    let apply2 = engine
+        .apply_portrait_edit(&PortraitEditRequest {
+            input_path: src.clone(),
+            output_path: tmp.join("p0_apply2.jpg"),
+            recipe: Some(r2),
+            subject_overrides: Vec::new(),
+            protect_features: None,
+            preview_mode: true,
+            preview_max_edge: 1200,
+            side_by_side_compare: false,
+        })
+        .unwrap();
+    assert_eq!(apply2.revision_id, "rev_0002");
+    assert_eq!(apply2.rollback.snapshot_id, "rev_0001");
+    assert_eq!(engine.list_portrait_history(&src).len(), 2);
+
+    // 5. Roll back rev_0002 -> rev_0001, then -> initial
+    let rb1 = engine
+        .rollback_portrait_edit(&RollbackRequest {
+            input_path: src.clone(),
+            target_revision_id: apply2.rollback.snapshot_id,
+            output_path: Some(tmp.join("p0_rb1.jpg")),
+            preview_mode: true,
+        })
+        .unwrap();
+    assert_eq!(rb1.restored_revision_id, "rev_0001");
+    assert!((rb1.restored_recipe.color.exposure - 0.0).abs() < 1e-6);
+    assert_eq!(rb1.restored_recipe.portrait.subjects.len(), 1);
+    assert!(tmp.join("p0_rb1.jpg").is_file());
+
+    let rb0 = engine
+        .rollback_portrait_edit(&RollbackRequest {
+            input_path: src.clone(),
+            target_revision_id: INITIAL_REVISION_ID.to_string(),
+            output_path: None,
+            preview_mode: true,
+        })
+        .unwrap();
+    assert_eq!(rb0.restored_revision_id, INITIAL_REVISION_ID);
+    assert!(rb0.restored_recipe.portrait.subjects.is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -3,6 +3,7 @@ pub mod bisenet;
 pub mod facemesh;
 pub mod mask_ops;
 pub mod onnx;
+pub mod portrait;
 pub mod traits;
 
 pub use analyzer::{HeuristicVisionProvider, build_inspection_report};
@@ -20,5 +21,9 @@ pub use onnx::OnnxVisionProvider;
 pub use onnx::{
     ExecutionProvider, ModelRegistry, ModelRegistryReport, ModelSpec, ModelStatus, ModelTask,
     compute_file_sha256, create_best_vision_provider, verify_model_sha256,
+};
+pub use portrait::{
+    MaskKind, MaskOp, MaskRecord, MaskRegistry, PORTRAIT_ANALYSIS_SCHEMA_VERSION, PortraitAnalysis,
+    SubjectAnalysis, build_subject_soft_region_mask, intersect_masks, subtract_mask, union_masks,
 };
 pub use traits::{VisionAnalysis, VisionProvider};
