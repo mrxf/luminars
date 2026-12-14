@@ -54,7 +54,18 @@ impl ImageDecoder for StandardImageIo {
         if crate::raw::is_raw_path(path) {
             return crate::raw::decode_raw_linear(path);
         }
-        let dyn_img = image::open(path)?;
+        // Sniff actual magic bytes so misnamed uploads (e.g. JPEG saved as .png) decode cleanly.
+        let reader = image::ImageReader::open(path).map_err(|source| LuminarsError::Io {
+            path: Some(path.to_path_buf()),
+            source,
+        })?;
+        let dyn_img = reader
+            .with_guessed_format()
+            .map_err(|source| LuminarsError::Io {
+                path: Some(path.to_path_buf()),
+                source,
+            })?
+            .decode()?;
         match dyn_img {
             DynamicImage::ImageRgb16(_)
             | DynamicImage::ImageRgba16(_)
