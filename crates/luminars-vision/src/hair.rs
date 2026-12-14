@@ -71,10 +71,11 @@ pub(crate) fn estimate_dark_hair(img: &LinearImage, skin: &MaskBuffer) -> Option
         let dx = ((i % w) as f32 - cx).abs() / width;
         let dy = ((i / w) as f32 - top) / width;
         let temple = ramp(0.37, 0.50, dx);
-        // Stop above the brow centrally. At the sides hair may reach the ears.
-        let support = (1. - ramp(0.63, 0.78, dx))
+        // Stop above the brow centrally. At the sides, allow connected long hair
+        // to extend down past the ears toward the jaw/neck.
+        let support = (1. - ramp(0.65, 0.82, dx))
             * ramp(-0.82, -0.59, dy)
-            * (1. - ramp(0.14, 0.23, dy - 0.38 * temple));
+            * (1. - ramp(0.14, 0.23, dy - 1.05 * temple));
         if support <= 0. {
             continue;
         }
@@ -88,16 +89,39 @@ pub(crate) fn estimate_dark_hair(img: &LinearImage, skin: &MaskBuffer) -> Option
         dark[i] = limit[i] * (1. - ramp(0.26, 0.49, y));
         luma[i] = y;
     }
+    // Below mid-ear level, require local strand-like texture so flat dark
+    // clothing or shadows near the lower frame are not pulled into the mask.
+    let mut grad = vec![0.; w * h];
+    for y in 1..h {
+        for x in 1..w {
+            let i = y * w + x;
+            grad[i] = (luma[i] - luma[i - 1]).abs() + (luma[i] - luma[i - w]).abs();
+        }
+    }
     let radius = ((width * 0.025).round() as usize).clamp(2, 10);
+    let tex_map = box_filter(&grad, w, h, radius);
+    for i in 0..dark.len() {
+        let dy = ((i / w) as f32 - top) / width;
+        if dy > 0.52 {
+            let lower = ramp(0.52, 0.72, dy);
+            let tex_gate = ramp(0.012, 0.032, tex_map[i]);
+            let factor = 1. - lower * (1. - tex_gate);
+            limit[i] *= factor;
+            dark[i] *= factor;
+        }
+    }
     let density = box_filter(&dark, w, h, radius);
     let mut alpha = MaskBuffer::filled(img.width, img.height, 0.).ok()?;
     for i in 0..dark.len() {
-        // Recover narrow gray strands surrounded by the same dark component.
-        dark[i] = dark[i].max(limit[i] * ramp(0.49, 0.80, density[i]));
+        let dy = ((i / w) as f32 - top) / width;
+        // Recover narrow and clustered gray strands surrounded by dark hair,
+        // using a slightly more permissive density threshold across the crown.
+        let (lo, hi) = if dy < 0.08 { (0.36, 0.68) } else { (0.45, 0.76) };
+        dark[i] = dark[i].max(limit[i] * ramp(lo, hi, density[i]));
     }
     let hair = largest_component(dark.iter().map(|&v| v > 0.18).collect(), w);
     let area = width * width;
-    if (hair.len() as f32) < 0.045 * area || hair.len() as f32 > 0.90 * area {
+    if (hair.len() as f32) < 0.045 * area || hair.len() as f32 > 1.45 * area {
         return None;
     }
     let mut crown = 0;
@@ -109,10 +133,10 @@ pub(crate) fn estimate_dark_hair(img: &LinearImage, skin: &MaskBuffer) -> Option
         if dx < 0.35 && dy < 0.03 && dy > -0.54 {
             crown += 1;
         }
-        if dx > 0.68 || i % w == 0 || i % w == w - 1 {
+        if dx > 0.72 || i % w == 0 || i % w == w - 1 {
             boundary += 1;
         }
-        if density[i] > 0.68
+        if density[i] > 0.60
             && i > w
             && i % w != 0
             && (luma[i] - luma[i - 1]).abs() + (luma[i] - luma[i - w]).abs() > 0.018
