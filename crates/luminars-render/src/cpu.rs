@@ -29,8 +29,8 @@ use luminars_core::color::{
 };
 use luminars_core::{
     ColorGrading, ColorPipeline, DetailPipeline, EffectsPipeline, FaceSummary, GeometryPipeline,
-    HslMixer, LinearImage, LiquifyPipeline, Lut3D, MaskBuffer, Recipe, Result, RetouchPipeline,
-    SkinUnifyConfig,
+    HairRetouchConfig, HslMixer, LinearImage, LiquifyPipeline, Lut3D, MaskBuffer, Recipe, Result,
+    RetouchPipeline, SkinUnifyConfig,
 };
 use luminars_vision::{
     MaskKind, PortraitAnalysis, box_filter, guided_filter, guided_filter_upsample, subtract_mask,
@@ -263,6 +263,14 @@ impl RenderBackend for CpuBackend {
             };
             render_patch(img, input.recipe, &masks, input.lut, &baked_curve, radii)?
         };
+
+        // Stage 2b-hair: Hair refinement (RemoveWhiteHair & HairGloss inside BiSeNet hair mask)
+        if !input.recipe.retouch.hair_retouch.is_noop()
+            && let Some(hair_coarse) = input.analysis.and_then(|a| a.hair_mask.as_ref())
+        {
+            let hair_m = guided_filter_upsample(hair_coarse, &frame, 0.006, 8e-4)?;
+            frame = apply_hair_retouch(&frame, &hair_m, &input.recipe.retouch.hair_retouch)?;
+        }
 
         // Stage 2b-global: Perceptual Lab skin-tone unification (whole-frame global pass)
         if input.recipe.retouch.skin_unify.enabled
@@ -1383,15 +1391,23 @@ fn apply_frequency_separation_params(
         src.clone()
     };
 
-    // 2. Linear-light Guided Filter Frequency Separation (luma/base evenness + pore preservation)
+    // 2. True 3-Band Edge-Preserving Frequency Separation:
+    //    - Band 1 (Fine 1-2px): real micro-pores (preserved via `tex_preserve`)
+    //    - Band 2 (Mid 3-14px): bumpy skin texture & uneven tonal blotches (flattened by `evenness`)
+    //    - Band 3 (Macro >14px): 3D facial lighting & bone structure (preserved)
     let mut cur = if evenness > 1e-4 {
         let guidance = working.to_luma_mask();
-        let (low_r, low_g, low_b) = guided_filter_rgb(&working, &guidance, radius, 0.012)?;
+        let fine_radius = (radius / 5).clamp(1, 3);
+        let (fine_r, fine_g, fine_b) = guided_filter_rgb(&working, &guidance, fine_radius, 0.008)?;
+        let (mid_r, mid_g, mid_b) = guided_filter_rgb(&working, &guidance, radius.clamp(4, 32), 0.035)?;
 
-        let smooth_radius = ((radius as f32 * 2.5).round() as usize).clamp(4, 64);
-        let even_r = guided_filter(&guidance, &low_r, smooth_radius, 0.06)?;
-        let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.06)?;
-        let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.06)?;
+        let macro_radius = ((radius as f32 * 2.4).round() as usize).clamp(8, 64);
+        let macro_r = guided_filter(&guidance, &mid_r, macro_radius, 0.06)?;
+        let macro_g = guided_filter(&guidance, &mid_g, macro_radius, 0.06)?;
+        let macro_b = guided_filter(&guidance, &mid_b, macro_radius, 0.06)?;
+
+        let mid_keep = (1.0 - evenness * 0.85).clamp(0.10, 1.0);
+        let macro_blend = evenness * 0.40;
 
         let pixels: Vec<[f32; 4]> = (0..n)
             .into_par_iter()
@@ -1402,17 +1418,21 @@ fn apply_frequency_separation_params(
                     return orig;
                 }
 
-                let hi_r = orig[0] - low_r.data[idx];
-                let hi_g = orig[1] - low_g.data[idx];
-                let hi_b = orig[2] - low_b.data[idx];
+                let hi_r = orig[0] - fine_r.data[idx];
+                let hi_g = orig[1] - fine_g.data[idx];
+                let hi_b = orig[2] - fine_b.data[idx];
 
-                let base_r = low_r.data[idx] + (even_r.data[idx] - low_r.data[idx]) * evenness;
-                let base_g = low_g.data[idx] + (even_g.data[idx] - low_g.data[idx]) * evenness;
-                let base_b = low_b.data[idx] + (even_b.data[idx] - low_b.data[idx]) * evenness;
+                let mid_b_r = fine_r.data[idx] - mid_r.data[idx];
+                let mid_b_g = fine_g.data[idx] - mid_g.data[idx];
+                let mid_b_b = fine_b.data[idx] - mid_b.data[idx];
 
-                let ret_r = (base_r + hi_r * tex_preserve).max(0.0);
-                let ret_g = (base_g + hi_g * tex_preserve).max(0.0);
-                let ret_b = (base_b + hi_b * tex_preserve).max(0.0);
+                let base_r = mid_r.data[idx] + (macro_r.data[idx] - mid_r.data[idx]) * macro_blend;
+                let base_g = mid_g.data[idx] + (macro_g.data[idx] - mid_g.data[idx]) * macro_blend;
+                let base_b = mid_b.data[idx] + (macro_b.data[idx] - mid_b.data[idx]) * macro_blend;
+
+                let ret_r = (base_r + mid_b_r * mid_keep + hi_r * tex_preserve).max(0.0);
+                let ret_g = (base_g + mid_b_g * mid_keep + hi_g * tex_preserve).max(0.0);
+                let ret_b = (base_b + mid_b_b * mid_keep + hi_b * tex_preserve).max(0.0);
 
                 [
                     orig[0] + (ret_r - orig[0]) * sw,
@@ -1626,6 +1646,94 @@ fn apply_skin_tone_unify(
         .collect();
 
     LinearImage::from_pixels(w, h, pixels)
+}
+
+/// Stage 2b-hair: Recolor isolated white/grey hair strands (`RemoveWhiteHair`) to the subject's
+/// natural dark hair tone while preserving strand texture & optional specular gloss.
+fn apply_hair_retouch(
+    src: &LinearImage,
+    hair_mask: &MaskBuffer,
+    cfg: &HairRetouchConfig,
+) -> Result<LinearImage> {
+    if cfg.is_noop() {
+        return Ok(src.clone());
+    }
+
+    // Estimate natural dark hair Lab target from 30th-percentile pixels inside hair_mask
+    let mut ls = Vec::new();
+    let mut as_ = Vec::new();
+    let mut bs = Vec::new();
+    for (idx, px) in src.pixels.iter().enumerate() {
+        if hair_mask.data[idx] > 0.65 {
+            let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+            if lab[0] < 45.0 {
+                ls.push(lab[0]);
+                as_.push(lab[1]);
+                bs.push(lab[2]);
+            }
+        }
+    }
+    if ls.len() < 32 {
+        return Ok(src.clone());
+    }
+    ls.sort_by(|a, b| a.total_cmp(b));
+    as_.sort_by(|a, b| a.total_cmp(b));
+    bs.sort_by(|a, b| a.total_cmp(b));
+    let p35 = (ls.len() * 35) / 100;
+    let dark_l = ls[p35].clamp(6.0, 32.0);
+    let dark_a = as_[as_.len() / 2];
+    let dark_b = bs[bs.len() / 2];
+
+    let rwh = cfg.remove_white_hair;
+    let gloss = cfg.gloss;
+
+    let pixels: Vec<[f32; 4]> = src
+        .pixels
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &orig)| {
+            let hw = hair_mask.data[idx];
+            if hw <= 1e-3 {
+                return orig;
+            }
+            let mut lab = linear_rgb_to_lab([orig[0], orig[1], orig[2]]);
+            let mut modified = false;
+
+            if rwh > 1e-4 {
+                // White/grey strands are significantly brighter than natural dark hair and low-chroma
+                let chroma = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
+                let l_excess = smoothstep(dark_l + 8.0, dark_l + 24.0, lab[0]);
+                let low_chroma = 1.0 - smoothstep(8.0, 18.0, chroma);
+                let w = hw * l_excess * low_chroma * rwh;
+                if w > 1e-3 {
+                    // Keep 20% of original relative brightness so individual strands stay 3D & natural
+                    let target_l = dark_l + (lab[0] - dark_l) * 0.20;
+                    lab[0] = lab[0] + (target_l - lab[0]) * w;
+                    lab[1] = lab[1] + (dark_a - lab[1]) * w;
+                    lab[2] = lab[2] + (dark_b - lab[2]) * w;
+                    modified = true;
+                }
+            }
+
+            if gloss > 1e-4 {
+                let sheen = smoothstep(28.0, 52.0, lab[0]) * (1.0 - smoothstep(65.0, 82.0, lab[0]));
+                let lift = hw * sheen * gloss * 5.0;
+                if lift > 1e-3 {
+                    lab[0] = (lab[0] + lift).clamp(0.0, 95.0);
+                    modified = true;
+                }
+            }
+
+            if modified {
+                let rgb = lab_to_linear_rgb(lab);
+                [rgb[0], rgb[1], rgb[2], orig[3]]
+            } else {
+                orig
+            }
+        })
+        .collect();
+
+    LinearImage::from_pixels(src.width, src.height, pixels)
 }
 
 /// Stage 2b: Localized eye brightening & teeth whitening.

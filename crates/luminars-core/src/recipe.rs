@@ -573,8 +573,26 @@ pub struct RetouchPipeline {
     pub teeth_whiten: f32,
     /// Lip texture refinement (vertical lip-wrinkle smoothing & subtle moisture sheen).
     pub lip_retouch: LipRetouchConfig,
+    /// Hair refinement (white/grey hair removal & subtle hair gloss inside BiSeNet hair mask).
+    pub hair_retouch: HairRetouchConfig,
     /// Neutral-gray Dodge & Burn 3D facial light sculpting (contour, under-eye bags, nasolabial folds).
     pub light_sculpt: LightSculptConfig,
+}
+
+/// Hair refinement controls (`RemoveWhiteHair` & `HairGloss` inside semantic hair mask).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct HairRetouchConfig {
+    /// Recolor isolated white/grey hair strands to natural dark hair tone (`[0.0, 1.0]`).
+    pub remove_white_hair: f32,
+    /// Subtle specular hair gloss boost (`[0.0, 1.0]`).
+    pub gloss: f32,
+}
+
+impl HairRetouchConfig {
+    pub fn is_noop(&self) -> bool {
+        self.remove_white_hair < 1e-4 && self.gloss < 1e-4
+    }
 }
 
 /// Neutral-gray Dodge & Burn facial light sculpting controls (compiled into a first-class [`LightField`]).
@@ -1125,6 +1143,9 @@ impl SubjectPortraitRecipe {
         r.teeth_whiten = (r.teeth_whiten * s).clamp(0.0, 1.0);
         r.lip_retouch.wrinkle_smooth = (r.lip_retouch.wrinkle_smooth * s).clamp(0.0, 1.0);
         r.lip_retouch.moisture_boost = (r.lip_retouch.moisture_boost * s).clamp(0.0, 1.0);
+        r.hair_retouch.remove_white_hair =
+            (r.hair_retouch.remove_white_hair * s).clamp(0.0, 1.0);
+        r.hair_retouch.gloss = (r.hair_retouch.gloss * s).clamp(0.0, 1.0);
         r.light_sculpt.dodge_burn_strength =
             (r.light_sculpt.dodge_burn_strength * s).clamp(0.0, 1.0);
         r.light_sculpt.eye_bag_reduce = (r.light_sculpt.eye_bag_reduce * s).clamp(0.0, 1.0);
@@ -1236,6 +1257,18 @@ where
     check(
         &format!("{prefix}.lip_retouch.moisture_boost"),
         r.lip_retouch.moisture_boost,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.hair_retouch.remove_white_hair"),
+        r.hair_retouch.remove_white_hair,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.hair_retouch.gloss"),
+        r.hair_retouch.gloss,
         0.0,
         1.0,
     )?;

@@ -19,7 +19,8 @@ pub use raw::{RAW_EXTENSIONS, decode_raw_linear, is_raw_enabled, is_raw_path};
 pub use recipe::{
     BlemishRemovalConfig, BlushConfig, BodyReshapePipeline, ColorGrading, ColorPipeline, ColorWheel,
     DenoiseConfig, DetailPipeline, EffectsPipeline, EyeRetouchConfig, EyeshadowConfig,
-    FrequencySeparationConfig, GeometryPipeline, GrainConfig, HslBand, HslMixer, LayerBlendMode,
+    FrequencySeparationConfig, GeometryPipeline, GrainConfig, HairRetouchConfig, HslBand, HslMixer,
+    LayerBlendMode,
     LayerKind, LayerSpec, LightSculptConfig, LipFinish, LipRetouchConfig, LipstickConfig,
     LiquifyPipeline, MakeupPipeline, OutputOptions, PortraitPipeline, RECIPE_SCHEMA_VERSION,
     Recipe, RetouchPipeline, SharpenConfig, SkinToneAdjust, SkinUnifyConfig, SubjectPortraitRecipe,
