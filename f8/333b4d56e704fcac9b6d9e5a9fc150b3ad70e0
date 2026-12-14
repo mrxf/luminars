@@ -1,0 +1,20 @@
+crates/luminars-vision/src/analyzer.rs
+  h_8f297825d1fe21 48-50,52
+crates/luminars-vision/src/blazeface.rs
+  h_8f297825d1fe21 1-272
+crates/luminars-vision/src/lib.rs
+  h_8f297825d1fe21 3,15-18
+crates/luminars-vision/src/onnx.rs
+  h_8f297825d1fe21 64,124,157-166,319,324,358-360,362,369-370,372-380,399,404,432,439-485,602-610,615-626,629-669,678,682-693,696-729,750-804,947
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.1",
+  "base_commit_sha": "f8333b4d56e704fcac9b6d9e5a9fc150b3ad70e0",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
