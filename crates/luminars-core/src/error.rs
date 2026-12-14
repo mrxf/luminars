@@ -14,6 +14,9 @@ pub enum LuminarsError {
     #[error("image decode/encode error: {0}")]
     Image(#[from] image::ImageError),
 
+    #[error("camera RAW decode error: {0}")]
+    RawDecode(String),
+
     #[error("invalid recipe: {0}")]
     InvalidRecipe(String),
 

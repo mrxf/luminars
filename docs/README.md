@@ -12,6 +12,8 @@
   - [迭代目录索引与路线图](iterations/README.md) — 所有历史迭代记录与后续演进规划。
   - [Iteration 001：方案深度评审与 Rust 基础框架搭建](iterations/001-architecture-and-foundation.md)
   - [Iteration 002：接入 ONNX Runtime (`ort`)、BiSeNet 与 MediaPipe FaceMesh](iterations/002-onnx-bisenet-facemesh.md)
+  - [Iteration 003：WGSL Compute Shader 全管线对齐与 GPU/CPU 像素级回归测试](iterations/003-wgpu-full-pipeline.md)
+  - [Iteration 004：纯 Rust 相机 RAW 线性解码扩展（`rawler`）](iterations/004-raw-decoder-rawler.md)
 
 ## 维护约定
 

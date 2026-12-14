@@ -51,6 +51,9 @@ pub struct StandardImageIo;
 
 impl ImageDecoder for StandardImageIo {
     fn decode_path(&self, path: &Path) -> Result<LinearImage> {
+        if crate::raw::is_raw_path(path) {
+            return crate::raw::decode_raw_linear(path);
+        }
         let dyn_img = image::open(path)?;
         match dyn_img {
             DynamicImage::ImageRgb16(_)

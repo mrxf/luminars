@@ -25,8 +25,8 @@ cargo test --workspace
 # Build with ONNX Runtime (BiSeNet + FaceMesh; add onnx-coreml / onnx-cuda / onnx-directml for HW acceleration)
 cargo test --workspace --features onnx
 
-# Build with both wgpu Compute Shaders and ONNX Runtime enabled
-cargo build --workspace --features "gpu,onnx"
+# Build with all optional capabilities enabled: wgpu Compute Shaders + ONNX Runtime + Camera RAW (`rawler`)
+cargo test --workspace --features "gpu,onnx,raw"
 
 # Inspect ONNX Runtime & local model catalog status ($LUMINARS_MODEL_DIR or .luminars/models)
 cargo run -p luminars-cli --features onnx -- models

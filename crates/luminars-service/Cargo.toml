@@ -13,6 +13,7 @@ onnx-coreml = ["luminars-vision/onnx-coreml"]
 onnx-cuda = ["luminars-vision/onnx-cuda"]
 onnx-directml = ["luminars-vision/onnx-directml"]
 onnx-dynamic = ["luminars-vision/onnx-dynamic"]
+raw = ["luminars-core/raw"]
 
 [dependencies]
 luminars-core.workspace = true

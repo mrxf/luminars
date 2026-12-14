@@ -6,6 +6,13 @@ Detailed design context and verification logs for each milestone live in [`docs/
 ## [Unreleased]
 
 ### Added
+- **Iteration 004** ([docs/iterations/004-raw-decoder-rawler.md](docs/iterations/004-raw-decoder-rawler.md)):
+  - Added optional pure-Rust camera RAW decoding (`--features raw`) powered by `rawler 0.8` (ARW, CR2, CR3, NEF, DNG, RAF/X-Trans, ORF, RW2, PEF, SRW, 3FR, IIQ).
+  - Configured `RawDevelop` to stop prior to sRGB gamma encoding, feeding sensor-calibrated linear Rec.709 `f32` directly into `LinearImage` with full 8-state EXIF orientation handling.
+- **Iteration 003** ([docs/iterations/003-wgpu-full-pipeline.md](docs/iterations/003-wgpu-full-pipeline.md)):
+  - Completed full 5-shader WGSL Compute Shader GPU pipeline (`color_grade.wgsl`, `box_filter_vec4.wgsl`, `guided_filter.wgsl`, `freq_sep_retouch.wgsl`, `liquify.wgsl`) with zero CPU fallback inside `WgpuBackend`.
+  - Implemented halo-aware tiled GPU execution with consistent resolution-independent Guided Filter radii and receptive-field halo sizing across both CPU and GPU backends.
+  - Added full-pipeline GPU vs CPU and tiled-GPU pixel-level parity regression test suite (`Δ < 1e-3`).
 - **Iteration 002** ([docs/iterations/002-onnx-bisenet-facemesh.md](docs/iterations/002-onnx-bisenet-facemesh.md)):
   - Integrated ONNX Runtime (`ort 2.0.0-rc.15`) behind `onnx`, `onnx-coreml`, `onnx-cuda`, `onnx-directml`, and `onnx-dynamic` Cargo features with automatic fallback to `HeuristicVisionProvider`.
   - Implemented BiSeNet 19-class CelebAMask-HQ preprocessing, numerically-stable Softmax soft-mask decoding (`skin_mask`, `eye_mask`, `teeth_mask`), and Guided Filter edge refinement.
