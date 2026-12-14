@@ -829,13 +829,13 @@ pub fn apply_color_pipeline(
             // 2. Smooth Highlights / Shadows / Whites / Blacks in linear space
             if has_tone {
                 let y = linear_luma([r, g, b]);
-                let shadow_w = (1.0 - (y / 0.25).clamp(0.0, 1.0)).powi(2);
-                let high_w = ((y - 0.35) / 0.65).clamp(0.0, 1.0).powi(2);
+                let shadow_w = (1.0 - (y / 0.28).clamp(0.0, 1.0)).powi(2);
+                let high_w = smoothstep(0.24, 1.05, y);
                 let black_w = (1.0 - (y / 0.14).clamp(0.0, 1.0)).powi(2);
                 let white_w = ((y - 0.65) / 0.35).clamp(0.0, 1.0).powi(2);
 
-                let tone_ev = color.shadows * 0.9 * shadow_w
-                    + color.highlights * 0.8 * high_w
+                let tone_ev = color.shadows * 1.25 * shadow_w
+                    + color.highlights * 1.45 * high_w
                     + color.blacks * 0.7 * black_w
                     + color.whites * 0.65 * white_w;
                 let gain = 2.0f32.powf(tone_ev);
@@ -919,7 +919,15 @@ pub fn apply_color_pipeline(
                     let mut hsl = rgb_to_hsl([sr, sg, sb]);
                     hsl[0] = (hsl[0] + color.skin_tone.hue_shift * sw).rem_euclid(360.0);
                     hsl[1] = (hsl[1] * (1.0 + color.skin_tone.saturation * 0.5 * sw)).clamp(0.0, 1.0);
-                    hsl[2] = (hsl[2] + color.skin_tone.luminance * 0.18 * sw).clamp(0.0, 1.0);
+                    // Roll off positive skin luminance lift in bright highlights so sunlit
+                    // rim-light patches never blow out into harsh white glare ("泛光").
+                    let lum_gate = if color.skin_tone.luminance > 0.0 {
+                        1.0 - smoothstep(0.64, 0.86, hsl[2])
+                    } else {
+                        1.0
+                    };
+                    hsl[2] =
+                        (hsl[2] + color.skin_tone.luminance * 0.22 * sw * lum_gate).clamp(0.0, 1.0);
                     let adj = hsl_to_rgb(hsl);
                     sr = adj[0];
                     sg = adj[1];
@@ -1632,11 +1640,21 @@ fn apply_skin_tone_unify(
             let la = low_a.data[idx] * 256.0 - 128.0;
             let lb = low_b.data[idx] * 256.0 - 128.0;
 
-            // Gate highlights/deep shadows so 3D shading and speculars never flatten
-            let tone_gate = smoothstep(18.0, 32.0, l_cur) * (1.0 - smoothstep(82.0, 94.0, l_cur));
-            let dl = ((target[0] - ll) * l_w * sw * tone_gate).clamp(-10.0, 10.0);
-            let da = ((target[1] - la) * c_w * sw * tone_gate).clamp(-14.0, 14.0);
-            let db = ((target[2] - lb) * c_w * sw * tone_gate).clamp(-14.0, 14.0);
+            // Protect deep shadows, but allow highlight-glare compression ("De-Shine / 压泛光")
+            // when sunlit/specular skin patches exceed target skin luminance.
+            let shadow_gate = smoothstep(18.0, 32.0, l_cur);
+            let raw_dl = target[0] - ll;
+            let (luma_gate, max_neg, chroma_gate) = if raw_dl < 0.0 && l_cur > target[0] + 4.0 {
+                // Bright skin glare patch: pull L* down & restore warm skin chroma into washed-out glare
+                let glare_boost = 1.0 + 0.65 * smoothstep(target[0] + 6.0, 88.0, l_cur);
+                (shadow_gate * glare_boost, -22.0, shadow_gate)
+            } else {
+                let hi_soft = 1.0 - smoothstep(82.0, 94.0, l_cur);
+                (shadow_gate * hi_soft, -12.0, shadow_gate * hi_soft)
+            };
+            let dl = (raw_dl * l_w * sw * luma_gate).clamp(max_neg, 14.0);
+            let da = ((target[1] - la) * c_w * sw * chroma_gate).clamp(-16.0, 16.0);
+            let db = ((target[2] - lb) * c_w * sw * chroma_gate).clamp(-16.0, 16.0);
 
             let rgb = lab_to_linear_rgb([
                 (l_cur + dl).clamp(0.0, 100.0),
