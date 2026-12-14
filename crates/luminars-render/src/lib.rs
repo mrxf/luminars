@@ -4,6 +4,7 @@ pub mod curve;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod preview;
+mod portrait;
 pub mod tiling;
 
 pub use backend::{RenderBackend, RenderInput, RenderOptions, create_best_backend};

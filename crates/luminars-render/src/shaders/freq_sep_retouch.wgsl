@@ -1,7 +1,6 @@
-// WGSL Compute Shader — Stage 2 & 2b: Edge-Preserving Frequency Separation, Blemish
-// Attenuation, Semantic Eye Brightening & Teeth Whitening.
+// WGSL Compute Shader — Stage 2 & 2b: Edge-Preserving Frequency Separation, Semantic Eye Brightening & Teeth Whitening.
 //
-// Uses packed `vec4<f32>` buffers (`low_rgb`, `even_rgb`, `masks = vec4(skin, blemish, eye, teeth)`)
+// Uses packed `vec4<f32>` buffers (`low_rgb`, `even_rgb`, `masks = vec4(skin, unused, eye, teeth)`)
 // so the entire stage requires only 5 storage bindings (WebGPU standard-limit friendly).
 
 struct RetouchUniforms {
@@ -10,14 +9,10 @@ struct RetouchUniforms {
     skin_evenness: f32,
     texture_preserve: f32,
 
-    blemish_enabled: u32,
-    blemish_threshold: f32,
-    blemish_strength: f32,
     eye_brighten: f32,
 
     teeth_whiten: f32,
     has_skin_mask: u32,
-    has_blemish_mask: u32,
     has_eye_mask: u32,
 
     has_teeth_mask: u32,
@@ -30,7 +25,7 @@ struct RetouchUniforms {
 @group(0) @binding(1) var<storage, read> src_pixels: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> low_rgb: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> even_rgb: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> masks: array<vec4<f32>>; // (skin, blemish, eye, teeth)
+@group(0) @binding(4) var<storage, read> masks: array<vec4<f32>>; // (skin, unused, eye, teeth)
 @group(0) @binding(5) var<storage, read_write> dst_pixels: array<vec4<f32>>;
 
 fn linear_to_srgb_channel(c: f32) -> f32 {
@@ -117,30 +112,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = masks[idx];
     var rgb = orig.rgb;
 
-    // Stage 2: Frequency Separation + Blemish Suppression
+    // Stage 2: Chroma and bounded detail smoothing
     if (params.fs_enabled != 0u && params.has_skin_mask != 0u) {
         let sw = m.x;
         if (sw > 1e-4) {
             let low = low_rgb[idx].rgb;
             let even = even_rgb[idx].rgb;
-            let hi = rgb - low;
-            let base = mix(low, even, params.skin_evenness);
-
-            var detail_scale = params.texture_preserve;
-            if (params.blemish_enabled != 0u && params.has_blemish_mask != 0u) {
-                let b_score = m.y;
-                if (b_score > params.blemish_threshold) {
-                    let norm = clamp(
-                        (b_score - params.blemish_threshold) / max(1.0 - params.blemish_threshold, 1e-4),
-                        0.0,
-                        1.0
-                    );
-                    detail_scale = detail_scale * (1.0 - norm * params.blemish_strength);
-                }
-            }
-
-            let ret = max(base + hi * detail_scale, vec3<f32>(0.0));
-            rgb = mix(rgb, ret, sw);
+            let weights = vec3<f32>(0.2126, 0.7152, 0.0722);
+            let y = dot(rgb, weights);
+            let low_y = dot(low, weights);
+            let even_y = dot(even, weights);
+            let edge = abs(y - low_y) / (y + low_y + 0.01);
+            let blend = sw * params.skin_evenness * (1.0 - smoothstep(0.08, 0.32, edge));
+            let dy = clamp((low_y - y) * (1.0 - params.texture_preserve), -0.06*y, 0.06*y);
+            let fine = (low - vec3<f32>(low_y)) - (rgb - vec3<f32>(y));
+            let coarse = (even - vec3<f32>(even_y)) - (low - vec3<f32>(low_y));
+            let chroma = fine * (1.0 - params.texture_preserve) + coarse;
+            rgb = clamp(rgb + blend * (chroma + vec3<f32>(dy)), vec3<f32>(0.0), vec3<f32>(1.0));
         }
     }
 

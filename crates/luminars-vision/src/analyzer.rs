@@ -8,7 +8,7 @@ use luminars_core::{ImageInspection, LabStats, LinearImage, MaskBuffer, Result};
 /// Built-in CPU heuristic vision provider.
 ///
 /// Uses perceptual CIE Lab + YCbCr skin-locus probability followed by Guided Filter
-/// edge snapping, plus Difference-of-Gaussians isolated blemish scoring inside skin.
+/// edge snapping, plus directional isolated blemish scoring inside skin.
 /// Serves as an immediate out-of-the-box baseline before plugging in ONNX models
 /// (BiSeNet + MediaPipe FaceMesh).
 #[derive(Debug, Default, Clone)]
@@ -16,12 +16,13 @@ pub struct HeuristicVisionProvider;
 
 impl VisionProvider for HeuristicVisionProvider {
     fn name(&self) -> &'static str {
-        "heuristic-lab-ycbcr-v1"
+        "heuristic-lab-ycbcr-v2"
     }
 
     fn analyze_proxy(&self, proxy: &LinearImage) -> Result<VisionAnalysis> {
         let w = proxy.width as usize;
         let h = proxy.height as usize;
+        let mut lip_signal = Vec::with_capacity(w * h);
         let mut raw_skin = Vec::with_capacity(w * h);
 
         for px in &proxy.pixels {
@@ -46,18 +47,32 @@ impl VisionProvider for HeuristicVisionProvider {
             let l_ok = smoothstep(15.0, 28.0, lab[0]) * (1.0 - smoothstep(88.0, 96.0, lab[0]));
             let warm_ok = smoothstep(2.0, 8.0, lab[1]) * smoothstep(2.0, 9.0, lab[2]);
 
+            // Strong red/magenta relative to yellow is common in lips.
+            // Use a soft gate so small red spots can still be repaired.
+            let lip = smoothstep(13.0, 25.0, lab[1] - lab[2] * 0.85);
+            lip_signal.push(lip);
             let prob = (ycbcr_prob * l_ok * warm_ok).clamp(0.0, 1.0);
             raw_skin.push(prob);
         }
 
+        let radius = ((proxy.short_edge() as f32 * 0.015).round() as usize).clamp(2, 16);
+        let lip_area = box_filter(&lip_signal, w, h, radius);
+        for i in 0..raw_skin.len() {
+            raw_skin[i] *=
+                1.0 - smoothstep(0.08, 0.36, lip_area[i]) * (0.55 + 0.45 * lip_signal[i]);
+        }
         let coarse_skin = MaskBuffer {
             width: proxy.width,
             height: proxy.height,
             data: raw_skin,
         };
         let guidance = proxy.to_luma_mask();
-        let radius = ((proxy.short_edge() as f32 * 0.015).round() as usize).clamp(2, 16);
-        let skin_mask = guided_filter(&guidance, &coarse_skin, radius, 2e-3)?;
+        let mut skin_mask = guided_filter(&guidance, &coarse_skin, radius, 2e-3)?;
+        // A filter may reduce confidence, but never turn excluded eyes, lips or
+        // deep shadows back into skin. Keep this invariant at both resolutions.
+        for (sw, raw) in skin_mask.data.iter_mut().zip(&coarse_skin.data) {
+            *sw = sw.min(*raw);
+        }
 
         // Isolated blemish candidate detector inside skin using local luminance/redness dip
         let (blemish_mask, blemish_count) = detect_blemish_candidates(proxy, &skin_mask);
@@ -74,35 +89,85 @@ impl VisionProvider for HeuristicVisionProvider {
     }
 }
 
-/// Detect isolated dark/reddish spots inside the skin mask using a small-scale DoG filter.
-pub(crate) fn detect_blemish_candidates(proxy: &LinearImage, skin_mask: &MaskBuffer) -> (MaskBuffer, usize) {
+/// Detect isolated dark/reddish spots inside the skin mask using a directional neighborhood test.
+pub(crate) fn detect_blemish_candidates(
+    proxy: &LinearImage,
+    skin_mask: &MaskBuffer,
+) -> (MaskBuffer, usize) {
     let w = proxy.width as usize;
     let h = proxy.height as usize;
 
-    // Emphasize green channel (blemishes/acne absorb green light strongly due to hemoglobin)
-    let green: Vec<f32> = proxy.pixels.iter().map(|p| linear_to_srgb(p[1])).collect();
-    let blur_small = box_filter(&green, w, h, 1);
-    let blur_large = box_filter(&green, w, h, 5);
-
+    // Look for compact green deficits surrounded by *clean skin*. A line
+    // (lash, wrinkle, lip seam) has a different directional profile from a spot.
+    let green: Vec<_> = proxy.pixels.iter().map(|p| linear_to_srgb(p[1])).collect();
+    let red: Vec<_> = proxy.pixels.iter().map(|p| linear_to_srgb(p[0])).collect();
+    let g = box_filter(&green, w, h, 1);
+    let r = box_filter(&red, w, h, 1);
+    let radius = ((w.min(h) as f32 * 0.015).round() as usize).clamp(3, 10);
+    let diagonal = (radius as f32 * 0.707).round() as usize;
+    // A wider guard band keeps the rims of nostrils, mouth corners, lashes
+    // and other extended features out of the sparse donor reconstruction.
+    let excluded: Vec<_> = skin_mask
+        .data
+        .iter()
+        .zip(&g)
+        .map(|(&sw, &value)| 1.0 - smoothstep(0.2, 0.5, sw) * smoothstep(0.13, 0.23, value))
+        .collect();
+    let nearby = box_filter(&excluded, w, h, radius * 2);
     let mut mask = vec![0.0f32; w * h];
-    for idx in 0..(w * h) {
-        let skin = skin_mask.data[idx];
-        if skin < 0.45 {
-            continue;
+    let mut count = 0;
+    for y in radius..h.saturating_sub(radius) {
+        for x in radius..w.saturating_sub(radius) {
+            let i = y * w + x;
+            if skin_mask.data[i] < 0.25 || nearby[i] > 0.05 {
+                continue;
+            }
+            let mut votes = 0;
+            let mut clean = 0;
+            let mut green_sum = 0.0;
+            let mut red_sum = 0.0;
+            for offset in [radius, radius * w, diagonal * (w + 1), diagonal * (w - 1)] {
+                for j in [i - offset, i + offset] {
+                    if skin_mask.data[j] > 0.42 {
+                        clean += 1;
+                        green_sum += g[j];
+                        red_sum += r[j];
+                        if g[j] > g[i] + 0.018 {
+                            votes += 1;
+                        }
+                    }
+                }
+            }
+            if clean < 6 || votes < 5 {
+                continue;
+            }
+            let dip = green_sum / clean as f32 - g[i];
+            let redness = r[i] - red_sum / clean as f32 + dip;
+            let score = smoothstep(0.018, 0.105, dip + redness.max(0.0) * 0.65)
+                * smoothstep(0.015, 0.05, dip)
+                * (1.0 - smoothstep(0.23, 0.36, dip));
+            mask[i] = score
+                * smoothstep(0.25, 0.60, skin_mask.data[i])
+                * (1.0 - smoothstep(0.005, 0.05, nearby[i]));
         }
-        // Negative spike relative to local surround indicates dark/reddish spot
-        let deficit = (blur_large[idx] - blur_small[idx]).max(0.0);
-        let score = smoothstep(0.035, 0.11, deficit) * skin;
-        mask[idx] = score;
     }
-
-    // Count local maxima above threshold as distinct candidate blemishes
-    let mut count = 0usize;
-    let step = 4usize;
-    for y in (step..h.saturating_sub(step)).step_by(step) {
-        for x in (step..w.saturating_sub(step)).step_by(step) {
-            let v = mask[y * w + x];
-            if v > 0.55 {
+    // Feather the repair footprint and count local peaks, breaking ties by index.
+    let feather = box_filter(&mask, w, h, (radius / 3).max(1));
+    for (v, f) in mask.iter_mut().zip(feather) {
+        *v = v.max((1.6 * f).min(1.0));
+    }
+    for y in radius..h.saturating_sub(radius) {
+        for x in radius..w.saturating_sub(radius) {
+            let i = y * w + x;
+            let d = radius / 2;
+            if mask[i] > 0.55
+                && (y - d..=y + d).all(|yy| {
+                    (x - d..=x + d).all(|xx| {
+                        let j = yy * w + xx;
+                        mask[j] < mask[i] || (mask[j] == mask[i] && j >= i)
+                    })
+                })
+            {
                 count += 1;
             }
         }
@@ -199,23 +264,10 @@ pub fn build_inspection_report(
 
     let mut diagnostics = Vec::new();
     if let Some(skin) = skin_lab {
-        if skin.l_mean < 60.0 {
-            let est_ev = ((68.0 - skin.l_mean) / 22.0).clamp(0.15, 1.5);
-            diagnostics.push(format!(
-                "Skin luminance L*={:.1} is underexposed (commercial portrait target ~65-74); consider color.exposure ≈ +{:.2} EV or skin_tone.luminance lift.",
-                skin.l_mean, est_ev
-            ));
-        } else if skin.l_mean > 78.0 {
-            diagnostics.push(format!(
-                "Skin luminance L*={:.1} is bright/near-overexposed; consider reducing color.exposure or color.highlights.",
-                skin.l_mean
-            ));
-        } else {
-            diagnostics.push(format!(
-                "Skin luminance L*={:.1} is well within commercial portrait target range (65-74).",
-                skin.l_mean
-            ));
-        }
+        diagnostics.push(format!(
+            "Skin L*={:.1} (std {:.1}). Preserve the subject's complexion. Check local contrast, dark features and highlights in portrait_quality before adding exposure.",
+            skin.l_mean, skin.l_std
+        ));
 
         if skin.b_mean > 22.0 {
             diagnostics.push(format!(
@@ -230,7 +282,7 @@ pub fn build_inspection_report(
         }
     } else {
         diagnostics.push(
-            "No dominant skin region detected by heuristic mask; treat as non-portrait or connect ONNX BiSeNet model."
+            "No dominant skin region detected. Check vision_backend and verify the portrait mask before retouching."
                 .to_string(),
         );
     }
@@ -249,7 +301,7 @@ pub fn build_inspection_report(
     }
     if analysis.blemish_count > 3 {
         diagnostics.push(format!(
-            "Detected {} localized skin blemish candidates; consider enabling retouch.auto_blemish_removal and moderate frequency_separation.skin_evenness (0.35-0.55) with texture_preserve >= 0.80.",
+            "Detected {} localized skin blemish candidates; consider enabling retouch.auto_blemish_removal and start with frequency_separation.skin_evenness 0.2-0.4 and texture_preserve >= 0.8. Inspect the eyes, lips and nostrils before increasing smoothing.",
             analysis.blemish_count
         ));
     }
@@ -285,4 +337,32 @@ fn round2(v: f32) -> f32 {
 #[inline]
 fn round4(v: f32) -> f32 {
     (v * 10000.0).round() / 10000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detector_ignores_deep_features_but_finds_isolated_spots() {
+        let mut img = LinearImage::new(256, 192).unwrap();
+        img.pixels.fill([0.42, 0.23, 0.15, 1.0]);
+        for y in 80..83 {
+            for x in 145..148 {
+                img.pixels[y * 256 + x] = [0.35, 0.115, 0.084, 1.];
+            }
+        }
+        for y in 76..86 {
+            for x in 68..84 {
+                img.pixels[y * 256 + x] = [0.008, 0.006, 0.005, 1.];
+            }
+        }
+        let a = HeuristicVisionProvider.analyze_proxy(&img).unwrap();
+        let spots = &a.blemish_mask.as_ref().unwrap().data;
+        assert!(spots[81 * 256 + 146] > 0.55);
+        assert!(a.skin_mask.data[81 * 256 + 76] < 0.01);
+        for y in 74..88 {
+            assert!(spots[y * 256 + 66..y * 256 + 86].iter().all(|s| *s < 0.01));
+        }
+    }
 }

@@ -1,12 +1,13 @@
 //! Production-quality Rayon CPU linear-light rendering pipeline.
 //!
 //! Executes the full Lightroom-grade + AI portrait retouching stack:
+//! - Source: protected skin mask and sparse local blemish healing.
 //! - Stage 1: Exposure, White Balance, Highlights/Shadows/Whites/Blacks, Dehaze, Soft Shoulder,
 //!   Perceptual Brightness, Contrast, Skin-Protected Vibrance & Saturation, 8-Band HSL Mixer,
 //!   Skin-Targeted HSL, 3-Way Color Grading, 256-entry Tone Curve LUT, and `.cube` 3D LUT.
 //! - Stage 1b: Denoise (edge-preserving luminance + opponent chroma), Clarity, Texture, and
 //!   edge-masked Unsharp Mask Sharpening.
-//! - Stage 2 & 2b: Edge-preserving Guided Filter Frequency Separation, blemish attenuation,
+//! - Stage 2 & 2b: Edge-preserving Guided Filter Frequency Separation,
 //!   semantic eye brightening, and teeth whitening.
 //! - Stage 3: FaceMesh anchor-driven inverse-warp liquify (Catmull-Rom bicubic).
 //! - Stage 4: Geometry & Framing (rotate 90, flip, straighten with auto-crop, normalized crop).
@@ -20,6 +21,7 @@ use crate::curve::{
     BakedToneCurve, HSL_BAND_ANCHORS, ResolvedGeometry, hash_to_signed_f32, pcg_hash,
 };
 use crate::tiling::plan_tiles;
+use crate::portrait::{heal_spots, protected_skin};
 use luminars_core::color::{
     hsl_to_rgb, linear_luma, linear_to_srgb, rgb_to_hsl, srgb_to_linear, white_balance_gains,
 };
@@ -37,6 +39,7 @@ pub struct CpuBackend;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PatchRadii {
     pub fs_radius: usize,
+    pub heal_radius: usize,
     pub clarity_radius: usize,
     pub texture_radius: usize,
     pub sharpen_radius: usize,
@@ -50,6 +53,7 @@ impl PatchRadii {
     pub fn from_short_edge(short_edge: u32, recipe: &Recipe) -> Self {
         let se = short_edge as f32;
         Self {
+            heal_radius: ((se * 0.016).round() as usize).clamp(3, 64),
             fs_radius: ((se * recipe.retouch.frequency_separation.radius_ratio).round() as usize)
                 .clamp(2, 64),
             clarity_radius: ((se * 0.025).round() as usize).clamp(4, 48),
@@ -64,19 +68,25 @@ impl PatchRadii {
     }
 
     pub fn required_halo(&self, recipe: &Recipe) -> u32 {
-        let mut h = (self.mask_gf_radius * 2) as u32;
-        if recipe.retouch.frequency_separation.skin_evenness > 1e-4
-            || recipe.retouch.auto_blemish_removal.enabled
-        {
-            h = h.max((self.fs_radius * 4 + self.mask_gf_radius * 2) as u32);
+        // Sequential filters accumulate support. Include donor samples,
+        // both guided passes (each has support 2r) and all enabled details.
+        let mut h = 2 * self.mask_gf_radius;
+        if recipe.retouch.auto_blemish_removal.enabled {
+            h += self.heal_radius;
         }
-        if recipe.detail.clarity.abs() > 1e-4 {
-            h = h.max((self.clarity_radius * 2 + 8) as u32);
+        if recipe.retouch.frequency_separation.skin_evenness > 1e-4 {
+            h += 2 * (self.fs_radius + (2 * self.fs_radius).min(64));
         }
-        if recipe.detail.denoise.color > 1e-4 {
-            h = h.max((self.denoise_color_radius * 2 + 8) as u32);
+        for (strength, radius) in [
+            (recipe.detail.clarity.abs(), self.clarity_radius),
+            (recipe.detail.texture.abs(), self.texture_radius),
+            (recipe.detail.sharpening.amount, self.sharpen_radius),
+            (recipe.detail.denoise.color, self.denoise_color_radius),
+            (recipe.detail.denoise.luminance, self.denoise_luma_radius),
+        ] {
+            if strength > 1e-4 { h += 2 * radius; }
         }
-        h.max(24)
+        h.max(24) as u32
     }
 }
 
@@ -109,7 +119,7 @@ impl RenderBackend for CpuBackend {
                     &patch,
                     tile.src_x,
                     tile.src_y,
-                    Some((radii.mask_gf_radius, 2e-3)),
+                    None,
                 )?;
                 let blemish_patch = extract_upsampled_mask_for_tile(
                     input.analysis.and_then(|a| a.blemish_mask.as_ref()),
@@ -169,7 +179,7 @@ impl RenderBackend for CpuBackend {
             dst
         } else {
             let skin_mask = match input.analysis {
-                Some(a) => Some(guided_filter_upsample(&a.skin_mask, img, 0.015, 2e-3)?),
+                Some(a) => Some(a.skin_mask.resize_bilinear(img.width, img.height)?),
                 None => None,
             };
             let blemish_mask = match input.analysis.and_then(|a| a.blemish_mask.as_ref()) {
@@ -276,19 +286,24 @@ pub(crate) fn render_patch(
     baked_curve: &BakedToneCurve,
     radii: PatchRadii,
 ) -> Result<LinearImage> {
+    let skin = masks.skin.map(|m| protected_skin(src, m, radii.mask_gf_radius)).transpose()?;
+    let healed = heal_spots(
+        src, skin.as_ref(), masks.blemish,
+        &recipe.retouch.auto_blemish_removal, radii.heal_radius,
+    );
     // Stage 1: Linear color grading, 8-band HSL, tone curve, color grading, 3D LUT
-    let mut img = apply_color_pipeline(src, &recipe.color, masks.skin, lut, baked_curve)?;
+    let mut img = apply_color_pipeline(&healed, &recipe.color, skin.as_ref(), lut, baked_curve)?;
+    drop(healed);
 
     // Stage 1b: Presence & Detail (Denoise -> Clarity -> Texture -> Edge-Masked Sharpening)
     if !recipe.detail.is_noop() {
         img = apply_detail_pipeline(&img, &recipe.detail, radii)?;
     }
 
-    // Stage 2: Edge-preserving Frequency Separation smoothing + blemish suppression
+    // Stage 2: Edge-preserving Frequency Separation smoothing
     let fs = &recipe.retouch.frequency_separation;
-    let blemish_active = recipe.retouch.auto_blemish_removal.enabled && masks.blemish.is_some();
-    if fs.skin_evenness > 1e-4 || blemish_active {
-        img = apply_frequency_separation(&img, recipe, masks.skin, masks.blemish, radii.fs_radius)?;
+    if fs.skin_evenness > 1e-4 && let Some(mask) = skin.as_ref() {
+        img = apply_frequency_separation(&img, recipe, mask, radii.fs_radius)?;
     }
 
     // Stage 2b: Semantic eye brightening & teeth whitening (driven by BiSeNet masks)
@@ -719,12 +734,11 @@ fn guided_filter_rgb(
     Ok((fr, fg, fb))
 }
 
-/// Stage 2: Edge-preserving Frequency Separation skin smoothing + blemish suppression.
+/// Stage 2: Edge-preserving Frequency Separation skin smoothing.
 fn apply_frequency_separation(
     src: &LinearImage,
     recipe: &Recipe,
-    skin_mask: Option<&MaskBuffer>,
-    blemish_mask: Option<&MaskBuffer>,
+    skin_mask: &MaskBuffer,
     radius: usize,
 ) -> Result<LinearImage> {
     let w = src.width;
@@ -741,48 +755,31 @@ fn apply_frequency_separation(
 
     let evenness = recipe.retouch.frequency_separation.skin_evenness;
     let tex_preserve = recipe.retouch.frequency_separation.texture_preserve;
-    let blemish_cfg = &recipe.retouch.auto_blemish_removal;
-
     let pixels: Vec<[f32; 4]> = (0..n)
         .into_par_iter()
         .map(|idx| {
             let orig = src.pixels[idx];
-            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-            if sw <= 1e-4 {
-                return orig;
+            let sw = skin_mask.data[idx];
+            if sw <= 1e-4 { return orig; }
+            let low = [low_r.data[idx], low_g.data[idx], low_b.data[idx]];
+            let even = [even_r.data[idx], even_g.data[idx], even_b.data[idx]];
+            let y = guidance.data[idx];
+            let low_y = linear_luma(low);
+            let even_y = linear_luma(even);
+            // Smooth chroma independently. Never replace facial shading with
+            // the large-radius average. Bound fine luma changes to 6% and
+            // fade them out entirely at edges. Keep the WGSL path in sync.
+            let edge = (y - low_y).abs() / (y + low_y + 0.01);
+            let blend = sw * evenness * (1.0 - smoothstep(0.08, 0.32, edge));
+            let dy = ((low_y - y) * (1.0 - tex_preserve)).clamp(-0.06*y, 0.06*y);
+            let mut out = orig;
+            for c in 0..3 {
+                let fine = (low[c]-low_y) - (orig[c]-y);
+                let coarse = (even[c]-even_y) - (low[c]-low_y);
+                let chroma = fine * (1.0 - tex_preserve) + coarse;
+                out[c] = (orig[c] + blend * (chroma + dy)).clamp(0.0, 1.0);
             }
-
-            let hi_r = orig[0] - low_r.data[idx];
-            let hi_g = orig[1] - low_g.data[idx];
-            let hi_b = orig[2] - low_b.data[idx];
-
-            let base_r = low_r.data[idx] + (even_r.data[idx] - low_r.data[idx]) * evenness;
-            let base_g = low_g.data[idx] + (even_g.data[idx] - low_g.data[idx]) * evenness;
-            let base_b = low_b.data[idx] + (even_b.data[idx] - low_b.data[idx]) * evenness;
-
-            let mut detail_scale = tex_preserve;
-            if blemish_cfg.enabled
-                && let Some(bm) = blemish_mask
-            {
-                let b_score = bm.data[idx];
-                if b_score > blemish_cfg.threshold {
-                    let norm = ((b_score - blemish_cfg.threshold)
-                        / (1.0 - blemish_cfg.threshold).max(1e-4))
-                    .clamp(0.0, 1.0);
-                    detail_scale *= 1.0 - norm * blemish_cfg.strength;
-                }
-            }
-
-            let ret_r = (base_r + hi_r * detail_scale).max(0.0);
-            let ret_g = (base_g + hi_g * detail_scale).max(0.0);
-            let ret_b = (base_b + hi_b * detail_scale).max(0.0);
-
-            [
-                orig[0] + (ret_r - orig[0]) * sw,
-                orig[1] + (ret_g - orig[1]) * sw,
-                orig[2] + (ret_b - orig[2]) * sw,
-                orig[3],
-            ]
+            out
         })
         .collect();
 
@@ -1019,34 +1016,7 @@ pub fn apply_geometry(src: &LinearImage, geom: &GeometryPipeline) -> Result<Line
                 // 1. Output normalized coords -> cropped space inside rotated frame
                 let u_out = (x as f32 + 0.5) / out_w as f32;
                 let v_out = (y as f32 + 0.5) / out_h as f32;
-                let u_crop = rg.crop_x + u_out * rg.crop_w;
-                let v_crop = rg.crop_y + v_out * rg.crop_h;
-
-                // 2. Inverse straighten rotation around center (0.5, 0.5) with aspect correction
-                let dx = (u_crop - 0.5) * rg.inv_zoom * aspect;
-                let dy = (v_crop - 0.5) * rg.inv_zoom;
-                // Inverse of clockwise theta is counter-clockwise (-theta)
-                let rx = dx * rg.cos_theta + dy * rg.sin_theta;
-                let ry = -dx * rg.sin_theta + dy * rg.cos_theta;
-                let mut u_rot = rx / aspect + 0.5;
-                let mut v_rot = ry + 0.5;
-
-                // 3. Flips in rotated frame
-                if rg.flip_h {
-                    u_rot = 1.0 - u_rot;
-                }
-                if rg.flip_v {
-                    v_rot = 1.0 - v_rot;
-                }
-
-                // 4. Inverse quarter-turn rotation back to source UV
-                let (u_src, v_src) = match rg.rot_quadrants {
-                    1 => (v_rot, 1.0 - u_rot),       // 90° CW -> inverse is 90° CCW
-                    2 => (1.0 - u_rot, 1.0 - v_rot), // 180°
-                    3 => (1.0 - v_rot, u_rot),       // 270° CW -> inverse is 90° CW
-                    _ => (u_rot, v_rot),
-                };
-
+                let (u_src, v_src) = rg.source_uv(u_out, v_out, aspect);
                 let src_x = u_src * src.width as f32 - 0.5;
                 let src_y = v_src * src.height as f32 - 0.5;
                 let mut px = src.sample_bicubic(src_x, src_y);

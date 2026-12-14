@@ -1,5 +1,6 @@
 //! High-level stateful [`LuminarsEngine`] orchestrating decode, vision, cache, and render.
 
+use crate::quality::{PortraitQuality, assess_portrait};
 use crate::cache::{AssetCache, CachedAsset, FileFingerprint};
 use luminars_core::{
     ImageDecoder, ImageEncoder, ImageInspection, Lut3D, OutputFormat, Recipe, Result,
@@ -59,6 +60,9 @@ pub struct ApplyResponse {
     pub render_backend: String,
     pub vision_backend: String,
     pub cache_hit: bool,
+    /// Matched, pre-encode measures. Absent for non-portraits or unaligned warps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_quality: Option<PortraitQuality>,
     pub elapsed_ms: u64,
 }
 
@@ -247,8 +251,16 @@ impl LuminarsEngine {
             options: RenderOptions::default(),
         })?;
 
+        let portrait_quality = assess_portrait(&source_img, &rendered, &asset.analysis, &req.recipe);
         let final_img = if req.side_by_side_compare {
-            compose_before_after(&source_img, &rendered)?
+            let aligned;
+            let before = if req.recipe.geometry.is_noop() {
+                source_img.as_ref()
+            } else {
+                aligned = luminars_render::cpu::apply_geometry(&source_img, &req.recipe.geometry)?;
+                &aligned
+            };
+            compose_before_after(before, &rendered)?
         } else {
             rendered
         };
@@ -269,6 +281,7 @@ impl LuminarsEngine {
             render_backend: self.backend.name().to_string(),
             vision_backend: asset.analysis.backend_name.clone(),
             cache_hit,
+            portrait_quality,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }

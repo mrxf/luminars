@@ -246,6 +246,38 @@ pub struct ResolvedGeometry {
 }
 
 impl ResolvedGeometry {
+    /// Inverse geometry shared by rendering and matched before/after measurements.
+    /// Aspect is the rotated source width divided by its height, before cropping.
+    pub fn source_uv(&self, u_out: f32, v_out: f32, aspect: f32) -> (f32, f32) {
+        let u_crop = self.crop_x + u_out * self.crop_w;
+        let v_crop = self.crop_y + v_out * self.crop_h;
+
+        // 2. Inverse straighten rotation around center (0.5, 0.5) with aspect correction
+        let dx = (u_crop - 0.5) * self.inv_zoom * aspect;
+        let dy = (v_crop - 0.5) * self.inv_zoom;
+        // Inverse of clockwise theta is counter-clockwise (-theta)
+        let rx = dx * self.cos_theta + dy * self.sin_theta;
+        let ry = -dx * self.sin_theta + dy * self.cos_theta;
+        let mut u_rot = rx / aspect + 0.5;
+        let mut v_rot = ry + 0.5;
+
+        // 3. Flips in rotated frame
+        if self.flip_h {
+            u_rot = 1.0 - u_rot;
+        }
+        if self.flip_v {
+            v_rot = 1.0 - v_rot;
+        }
+
+        // 4. Inverse quarter-turn rotation back to source UV
+        match self.rot_quadrants {
+            1 => (v_rot, 1.0 - u_rot),       // 90° CW -> inverse is 90° CCW
+            2 => (1.0 - u_rot, 1.0 - v_rot), // 180°
+            3 => (1.0 - v_rot, u_rot),       // 270° CW -> inverse is 90° CW
+            _ => (u_rot, v_rot),
+        }
+    }
+
     pub fn from_recipe(src_w: u32, src_h: u32, g: &GeometryPipeline) -> Self {
         let rot_quadrants = (g.rotate_90.rem_euclid(360) / 90) as u32;
         let (rot_w, rot_h) = if rot_quadrants % 2 == 1 {

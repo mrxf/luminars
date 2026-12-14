@@ -65,7 +65,7 @@ pub struct ImageInspection {
     pub global_lab: LabStats,
     /// Fraction of image covered by estimated or segmented skin mask.
     pub skin_coverage_ratio: f32,
-    /// Perceptual Lab statistics inside the skin mask (commercial portrait sweet spot: `L* 65..74`).
+    /// Perceptual Lab statistics inside the skin mask.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin_lab: Option<LabStats>,
     /// Number of detected isolated blemish-like spots inside the skin region.
