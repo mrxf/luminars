@@ -67,6 +67,8 @@ impl VisionProvider for HeuristicVisionProvider {
             skin_mask,
             eye_mask: None,
             teeth_mask: None,
+            lip_mask: None,
+            hair_mask: None,
             blemish_mask: Some(blemish_mask),
             blemish_count,
             faces: Vec::new(),
@@ -74,25 +76,45 @@ impl VisionProvider for HeuristicVisionProvider {
     }
 }
 
-/// Detect isolated dark/reddish spots inside the skin mask using a small-scale DoG filter.
+/// Detect isolated dark/reddish blemishes inside the skin mask using multi-criteria
+/// filtering: green-channel DoG deficit + Lab `a*` local redness spike + skin-edge isolation.
 pub(crate) fn detect_blemish_candidates(proxy: &LinearImage, skin_mask: &MaskBuffer) -> (MaskBuffer, usize) {
     let w = proxy.width as usize;
     let h = proxy.height as usize;
 
-    // Emphasize green channel (blemishes/acne absorb green light strongly due to hemoglobin)
+    // 1. Emphasize green channel (blemishes/acne absorb green light strongly due to hemoglobin)
     let green: Vec<f32> = proxy.pixels.iter().map(|p| linear_to_srgb(p[1])).collect();
     let blur_small = box_filter(&green, w, h, 1);
     let blur_large = box_filter(&green, w, h, 5);
 
+    // 2. Local Lab a* (redness) spike to distinguish inflamed acne from neutral shading
+    let lab_a: Vec<f32> = proxy
+        .pixels
+        .iter()
+        .map(|p| linear_rgb_to_lab([p[0], p[1], p[2]])[1])
+        .collect();
+    let a_small = box_filter(&lab_a, w, h, 1);
+    let a_large = box_filter(&lab_a, w, h, 5);
+
+    // 3. Skin interior gate: avoid false positives along hair/eye/jawline boundary transitions
+    let skin_eroded = box_filter(&skin_mask.data, w, h, 3);
+
     let mut mask = vec![0.0f32; w * h];
     for idx in 0..(w * h) {
         let skin = skin_mask.data[idx];
-        if skin < 0.45 {
+        let interior = smoothstep(0.55, 0.85, skin_eroded[idx]);
+        if skin < 0.45 || interior <= 1e-3 {
             continue;
         }
-        // Negative spike relative to local surround indicates dark/reddish spot
+        // Negative green-channel spike relative to local surround
         let deficit = (blur_large[idx] - blur_small[idx]).max(0.0);
-        let score = smoothstep(0.035, 0.11, deficit) * skin;
+        let green_score = smoothstep(0.035, 0.11, deficit);
+
+        // Positive redness spike relative to local skin surround
+        let red_spike = (a_small[idx] - a_large[idx]).max(0.0);
+        let red_boost = 0.75 + 0.25 * smoothstep(1.2, 5.5, red_spike);
+
+        let score = (green_score * red_boost * skin * interior).clamp(0.0, 1.0);
         mask[idx] = score;
     }
 

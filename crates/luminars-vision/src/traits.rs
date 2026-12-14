@@ -16,6 +16,10 @@ pub struct VisionAnalysis {
     pub eye_mask: Option<MaskBuffer>,
     /// Optional teeth mask `[0.0, 1.0]` at proxy resolution.
     pub teeth_mask: Option<MaskBuffer>,
+    /// Optional upper/lower lip mask `[0.0, 1.0]` at proxy resolution.
+    pub lip_mask: Option<MaskBuffer>,
+    /// Optional hair mask `[0.0, 1.0]` at proxy resolution.
+    pub hair_mask: Option<MaskBuffer>,
     /// Isolated blemish probability map `[0.0, 1.0]` at proxy resolution.
     pub blemish_mask: Option<MaskBuffer>,
     pub blemish_count: usize,

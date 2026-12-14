@@ -21,14 +21,17 @@ use crate::curve::{
 };
 use crate::tiling::plan_tiles;
 use luminars_core::color::{
-    hsl_to_rgb, linear_luma, linear_to_srgb, rgb_to_hsl, srgb_to_linear, white_balance_gains,
+    hsl_to_rgb, lab_to_linear_rgb, linear_luma, linear_rgb_to_lab, linear_to_srgb, rgb_to_hsl,
+    srgb_to_linear, white_balance_gains,
 };
 use luminars_core::{
     ColorGrading, ColorPipeline, DetailPipeline, EffectsPipeline, FaceSummary, GeometryPipeline,
     HslMixer, LinearImage, LiquifyPipeline, Lut3D, MaskBuffer, Recipe, Result, RetouchPipeline,
+    SkinUnifyConfig,
 };
 use luminars_vision::{
-    MaskKind, PortraitAnalysis, guided_filter, guided_filter_upsample, subtract_mask, union_masks,
+    MaskKind, PortraitAnalysis, box_filter, guided_filter, guided_filter_upsample, subtract_mask,
+    union_masks,
 };
 use rayon::prelude::*;
 
@@ -102,17 +105,31 @@ impl RenderBackend for CpuBackend {
             if !input.recipe.portrait.protect_features {
                 return a.skin_mask.clone();
             }
-            let protect = match (&a.eye_mask, &a.teeth_mask) {
-                (Some(e), Some(t)) => Some(union_masks(e, t)),
-                (Some(e), None) => Some(e.clone()),
-                (None, Some(t)) => Some(t.clone()),
-                (None, None) => None,
-            };
+            let mut protect: Option<MaskBuffer> = None;
+            for m in [
+                a.eye_mask.as_ref(),
+                a.teeth_mask.as_ref(),
+                a.lip_mask.as_ref(),
+                a.hair_mask.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                protect = Some(match protect {
+                    Some(acc) => union_masks(&acc, m),
+                    None => m.clone(),
+                });
+            }
             match protect {
                 Some(p) => subtract_mask(&a.skin_mask, &p, 1.0),
                 None => a.skin_mask.clone(),
             }
         });
+
+        let need_eye_mask = input.recipe.retouch.eye_brighten > 1e-4
+            || !input.recipe.retouch.eye_detail.is_noop();
+        let need_teeth_mask = input.recipe.retouch.teeth_whiten > 1e-4;
+        let need_lip_mask = !input.recipe.retouch.lip_retouch.is_noop() || need_teeth_mask;
 
         let mut frame = if needs_tiling {
             let halo = radii.required_halo(input.recipe);
@@ -139,7 +156,7 @@ impl RenderBackend for CpuBackend {
                     tile.src_y,
                     None,
                 )?;
-                let eye_patch = if input.recipe.retouch.eye_brighten > 1e-4 {
+                let eye_patch = if need_eye_mask {
                     extract_upsampled_mask_for_tile(
                         input.analysis.and_then(|a| a.eye_mask.as_ref()),
                         img.width,
@@ -152,9 +169,22 @@ impl RenderBackend for CpuBackend {
                 } else {
                     None
                 };
-                let teeth_patch = if input.recipe.retouch.teeth_whiten > 1e-4 {
+                let teeth_patch = if need_teeth_mask {
                     extract_upsampled_mask_for_tile(
                         input.analysis.and_then(|a| a.teeth_mask.as_ref()),
+                        img.width,
+                        img.height,
+                        &patch,
+                        tile.src_x,
+                        tile.src_y,
+                        Some((radii.fine_gf_radius, 1e-3)),
+                    )?
+                } else {
+                    None
+                };
+                let lip_patch = if need_lip_mask {
+                    extract_upsampled_mask_for_tile(
+                        input.analysis.and_then(|a| a.lip_mask.as_ref()),
                         img.width,
                         img.height,
                         &patch,
@@ -171,6 +201,7 @@ impl RenderBackend for CpuBackend {
                     blemish: blemish_patch.as_ref(),
                     eye: eye_patch.as_ref(),
                     teeth: teeth_patch.as_ref(),
+                    lip: lip_patch.as_ref(),
                 };
 
                 let processed =
@@ -195,7 +226,7 @@ impl RenderBackend for CpuBackend {
                 Some(m) => Some(m.resize_bilinear(img.width, img.height)?),
                 None => None,
             };
-            let eye_mask = if input.recipe.retouch.eye_brighten > 1e-4 {
+            let eye_mask = if need_eye_mask {
                 match input.analysis.and_then(|a| a.eye_mask.as_ref()) {
                     Some(m) => Some(guided_filter_upsample(m, img, 0.008, 1e-3)?),
                     None => None,
@@ -203,8 +234,16 @@ impl RenderBackend for CpuBackend {
             } else {
                 None
             };
-            let teeth_mask = if input.recipe.retouch.teeth_whiten > 1e-4 {
+            let teeth_mask = if need_teeth_mask {
                 match input.analysis.and_then(|a| a.teeth_mask.as_ref()) {
+                    Some(m) => Some(guided_filter_upsample(m, img, 0.008, 1e-3)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let lip_mask = if need_lip_mask {
+                match input.analysis.and_then(|a| a.lip_mask.as_ref()) {
                     Some(m) => Some(guided_filter_upsample(m, img, 0.008, 1e-3)?),
                     None => None,
                 }
@@ -217,9 +256,37 @@ impl RenderBackend for CpuBackend {
                 blemish: blemish_mask.as_ref(),
                 eye: eye_mask.as_ref(),
                 teeth: teeth_mask.as_ref(),
+                lip: lip_mask.as_ref(),
             };
             render_patch(img, input.recipe, &masks, input.lut, &baked_curve, radii)?
         };
+
+        // Stage 2b-global: Perceptual Lab skin-tone unification (whole-frame global pass)
+        if input.recipe.retouch.skin_unify.enabled
+            && input.recipe.retouch.skin_unify.strength > 1e-4
+            && let Some(ref global_skin) = protected_global_skin
+        {
+            let full_skin = guided_filter_upsample(global_skin, &frame, 0.015, 2e-3)?;
+            let ref_lab = if let Some(ref ref_sid) = input.recipe.retouch.skin_unify.reference_subject
+                && let Some(analysis) = input.analysis
+            {
+                let pa = PortraitAnalysis::from_vision_analysis("render", analysis);
+                pa.masks
+                    .effective_skin_mask(Some(ref_sid), 1.0)
+                    .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                    .transpose()?
+                    .and_then(|rm| estimate_robust_skin_lab(&frame, &rm))
+            } else {
+                None
+            };
+            frame = apply_skin_tone_unify(
+                &frame,
+                &full_skin,
+                &input.recipe.retouch.skin_unify,
+                ref_lab,
+                radii.fs_radius,
+            )?;
+        }
 
         // Stage 2c: Per-subject portrait retouch overrides (multi-person isolation)
         if let Some(analysis) = input.analysis
@@ -249,7 +316,9 @@ impl RenderBackend for CpuBackend {
                     .for_subject(&subj.subject_id, MaskKind::Blemish)
                     .map(|m| m.resize_bilinear(frame.width, frame.height))
                     .transpose()?;
-                let subj_eye = if subj_retouch.eye_brighten > 1e-4 {
+                let subj_eye = if subj_retouch.eye_brighten > 1e-4
+                    || !subj_retouch.eye_detail.is_noop()
+                {
                     pa.masks
                         .for_subject(&subj.subject_id, MaskKind::Eyes)
                         .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
@@ -265,6 +334,16 @@ impl RenderBackend for CpuBackend {
                 } else {
                     None
                 };
+                let subj_lip = if !subj_retouch.lip_retouch.is_noop()
+                    || subj_retouch.teeth_whiten > 1e-4
+                {
+                    pa.masks
+                        .for_subject(&subj.subject_id, MaskKind::Lips)
+                        .map(|m| guided_filter_upsample(m, &frame, 0.008, 1e-3))
+                        .transpose()?
+                } else {
+                    None
+                };
 
                 let fs_radius = ((frame.short_edge() as f32
                     * subj_retouch.frequency_separation.radius_ratio)
@@ -272,7 +351,10 @@ impl RenderBackend for CpuBackend {
                     .clamp(2, 64);
                 let blemish_active =
                     subj_retouch.auto_blemish_removal.enabled && subj_blemish.is_some();
-                if subj_retouch.frequency_separation.skin_evenness > 1e-4 || blemish_active {
+                if subj_retouch.frequency_separation.skin_evenness > 1e-4
+                    || subj_retouch.frequency_separation.chroma_evenness > 1e-4
+                    || blemish_active
+                {
                     frame = apply_frequency_separation_params(
                         &frame,
                         &subj_retouch,
@@ -281,14 +363,39 @@ impl RenderBackend for CpuBackend {
                         fs_radius,
                     )?;
                 }
-                let eye_active = subj_retouch.eye_brighten > 1e-4 && subj_eye.is_some();
+                if subj_retouch.skin_unify.enabled
+                    && subj_retouch.skin_unify.strength > 1e-4
+                    && let Some(ref s_skin) = subj_skin
+                {
+                    let ref_lab = if let Some(ref ref_sid) = subj_retouch.skin_unify.reference_subject {
+                        pa.masks
+                            .effective_skin_mask(Some(ref_sid), 1.0)
+                            .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                            .transpose()?
+                            .and_then(|rm| estimate_robust_skin_lab(&frame, &rm))
+                    } else {
+                        None
+                    };
+                    frame = apply_skin_tone_unify(
+                        &frame,
+                        s_skin,
+                        &subj_retouch.skin_unify,
+                        ref_lab,
+                        fs_radius,
+                    )?;
+                }
+                let eye_active = (subj_retouch.eye_brighten > 1e-4
+                    || !subj_retouch.eye_detail.is_noop())
+                    && subj_eye.is_some();
                 let teeth_active = subj_retouch.teeth_whiten > 1e-4 && subj_teeth.is_some();
-                if eye_active || teeth_active {
+                let lip_active = !subj_retouch.lip_retouch.is_noop() && subj_lip.is_some();
+                if eye_active || teeth_active || lip_active {
                     let subj_masks = PatchMasks {
                         skin: subj_skin.as_ref(),
                         blemish: subj_blemish.as_ref(),
                         eye: subj_eye.as_ref(),
                         teeth: subj_teeth.as_ref(),
+                        lip: subj_lip.as_ref(),
                     };
                     frame = apply_localized_feature_retouch_params(
                         &frame,
@@ -349,6 +456,7 @@ pub(crate) struct PatchMasks<'a> {
     pub blemish: Option<&'a MaskBuffer>,
     pub eye: Option<&'a MaskBuffer>,
     pub teeth: Option<&'a MaskBuffer>,
+    pub lip: Option<&'a MaskBuffer>,
 }
 
 fn extract_upsampled_mask_for_tile(
@@ -404,17 +512,20 @@ pub(crate) fn render_patch(
         img = apply_detail_pipeline(&img, &recipe.detail, radii)?;
     }
 
-    // Stage 2: Edge-preserving Frequency Separation smoothing + blemish suppression
+    // Stage 2: Edge-preserving Frequency Separation smoothing + Lab chroma evenness + blemish inpainting
     let fs = &recipe.retouch.frequency_separation;
     let blemish_active = recipe.retouch.auto_blemish_removal.enabled && masks.blemish.is_some();
-    if fs.skin_evenness > 1e-4 || blemish_active {
+    if fs.skin_evenness > 1e-4 || fs.chroma_evenness > 1e-4 || blemish_active {
         img = apply_frequency_separation(&img, recipe, masks.skin, masks.blemish, radii.fs_radius)?;
     }
 
-    // Stage 2b: Semantic eye brightening & teeth whitening (driven by BiSeNet masks)
-    let eye_active = recipe.retouch.eye_brighten > 1e-4 && masks.eye.is_some();
+    // Stage 2b: Semantic layered eye retouch, lip-protected teeth whitening, and lip wrinkle repair
+    let eye_active =
+        (recipe.retouch.eye_brighten > 1e-4 || !recipe.retouch.eye_detail.is_noop())
+            && masks.eye.is_some();
     let teeth_active = recipe.retouch.teeth_whiten > 1e-4 && masks.teeth.is_some();
-    if eye_active || teeth_active {
+    let lip_active = !recipe.retouch.lip_retouch.is_noop() && masks.lip.is_some();
+    if eye_active || teeth_active || lip_active {
         img = apply_localized_feature_retouch(&img, recipe, masks)?;
     }
 
@@ -859,60 +970,315 @@ fn apply_frequency_separation_params(
 ) -> Result<LinearImage> {
     let w = src.width;
     let h = src.height;
-    let n = (w as usize) * (h as usize);
-
-    let guidance = src.to_luma_mask();
-    let (low_r, low_g, low_b) = guided_filter_rgb(src, &guidance, radius, 0.015)?;
-
-    let smooth_radius = (radius * 2).min(64);
-    let even_r = guided_filter(&guidance, &low_r, smooth_radius, 0.04)?;
-    let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.04)?;
-    let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.04)?;
+    let wu = w as usize;
+    let hu = h as usize;
+    let n = wu * hu;
 
     let evenness = retouch.frequency_separation.skin_evenness;
+    let chroma_evenness = retouch.frequency_separation.chroma_evenness;
     let tex_preserve = retouch.frequency_separation.texture_preserve;
     let blemish_cfg = &retouch.auto_blemish_removal;
+
+    // 1. Optional surround-matched blemish inpainting (clean neighbor ring interpolation)
+    let working = if blemish_cfg.enabled
+        && blemish_cfg.strength > 1e-4
+        && let Some(bm) = blemish_mask
+    {
+        let inpaint_radius = (radius / 2).clamp(3, 14);
+        let mut clean_w = vec![0.0f32; n];
+        let mut wr = vec![0.0f32; n];
+        let mut wg = vec![0.0f32; n];
+        let mut wb = vec![0.0f32; n];
+        let mut b_blend = vec![0.0f32; n];
+
+        for idx in 0..n {
+            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(1.0);
+            let b_score = bm.data[idx];
+            let norm = if b_score > blemish_cfg.threshold {
+                ((b_score - blemish_cfg.threshold) / (1.0 - blemish_cfg.threshold).max(1e-4))
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            b_blend[idx] = norm * blemish_cfg.strength * sw;
+            // Weight clean surrounding skin pixels heavily, exclude blemish core
+            let cw = (1.0 - norm).powi(2) * sw.max(0.05);
+            clean_w[idx] = cw;
+            let p = src.pixels[idx];
+            wr[idx] = p[0] * cw;
+            wg[idx] = p[1] * cw;
+            wb[idx] = p[2] * cw;
+        }
+
+        let sum_w = box_filter(&clean_w, wu, hu, inpaint_radius);
+        let sum_r = box_filter(&wr, wu, hu, inpaint_radius);
+        let sum_g = box_filter(&wg, wu, hu, inpaint_radius);
+        let sum_b = box_filter(&wb, wu, hu, inpaint_radius);
+
+        let pixels: Vec<[f32; 4]> = (0..n)
+            .into_par_iter()
+            .map(|idx| {
+                let orig = src.pixels[idx];
+                let t = b_blend[idx];
+                if t <= 1e-4 || sum_w[idx] <= 1e-5 {
+                    return orig;
+                }
+                let inv = 1.0 / sum_w[idx];
+                let fill_r = sum_r[idx] * inv;
+                let fill_g = sum_g[idx] * inv;
+                let fill_b = sum_b[idx] * inv;
+                [
+                    (orig[0] + (fill_r - orig[0]) * t).max(0.0),
+                    (orig[1] + (fill_g - orig[1]) * t).max(0.0),
+                    (orig[2] + (fill_b - orig[2]) * t).max(0.0),
+                    orig[3],
+                ]
+            })
+            .collect();
+        LinearImage::from_pixels(w, h, pixels)?
+    } else {
+        src.clone()
+    };
+
+    // 2. Linear-light Guided Filter Frequency Separation (luma/base evenness + pore preservation)
+    let mut cur = if evenness > 1e-4 {
+        let guidance = working.to_luma_mask();
+        let (low_r, low_g, low_b) = guided_filter_rgb(&working, &guidance, radius, 0.015)?;
+
+        let smooth_radius = (radius * 2).min(64);
+        let even_r = guided_filter(&guidance, &low_r, smooth_radius, 0.04)?;
+        let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.04)?;
+        let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.04)?;
+
+        let pixels: Vec<[f32; 4]> = (0..n)
+            .into_par_iter()
+            .map(|idx| {
+                let orig = working.pixels[idx];
+                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+                if sw <= 1e-4 {
+                    return orig;
+                }
+
+                let hi_r = orig[0] - low_r.data[idx];
+                let hi_g = orig[1] - low_g.data[idx];
+                let hi_b = orig[2] - low_b.data[idx];
+
+                let base_r = low_r.data[idx] + (even_r.data[idx] - low_r.data[idx]) * evenness;
+                let base_g = low_g.data[idx] + (even_g.data[idx] - low_g.data[idx]) * evenness;
+                let base_b = low_b.data[idx] + (even_b.data[idx] - low_b.data[idx]) * evenness;
+
+                let ret_r = (base_r + hi_r * tex_preserve).max(0.0);
+                let ret_g = (base_g + hi_g * tex_preserve).max(0.0);
+                let ret_b = (base_b + hi_b * tex_preserve).max(0.0);
+
+                [
+                    orig[0] + (ret_r - orig[0]) * sw,
+                    orig[1] + (ret_g - orig[1]) * sw,
+                    orig[2] + (ret_b - orig[2]) * sw,
+                    orig[3],
+                ]
+            })
+            .collect();
+        LinearImage::from_pixels(w, h, pixels)?
+    } else {
+        working
+    };
+
+    // 3. Separate CIE Lab a*/b* chroma blotch smoothing (eliminates redness/patchiness while keeping L* pores 100% crisp)
+    if chroma_evenness > 1e-4 {
+        let guidance = cur.to_luma_mask();
+        let mut lab_l = Vec::with_capacity(n);
+        let mut lab_a = Vec::with_capacity(n);
+        let mut lab_b = Vec::with_capacity(n);
+        for px in &cur.pixels {
+            let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+            lab_l.push(lab[0]);
+            // Normalize a*/b* into ~[0, 1] for guided_filter clamp safety
+            lab_a.push(((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0));
+            lab_b.push(((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0));
+        }
+        let chroma_radius = (radius * 2).clamp(3, 64);
+        let smooth_a = guided_filter(
+            &guidance,
+            &MaskBuffer {
+                width: w,
+                height: h,
+                data: lab_a.clone(),
+            },
+            chroma_radius,
+            0.025,
+        )?;
+        let smooth_b = guided_filter(
+            &guidance,
+            &MaskBuffer {
+                width: w,
+                height: h,
+                data: lab_b.clone(),
+            },
+            chroma_radius,
+            0.025,
+        )?;
+
+        let pixels: Vec<[f32; 4]> = (0..n)
+            .into_par_iter()
+            .map(|idx| {
+                let orig = cur.pixels[idx];
+                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+                let t = sw * chroma_evenness;
+                if t <= 1e-4 {
+                    return orig;
+                }
+                let a_orig = lab_a[idx] * 256.0 - 128.0;
+                let b_orig = lab_b[idx] * 256.0 - 128.0;
+                let a_sm = smooth_a.data[idx] * 256.0 - 128.0;
+                let b_sm = smooth_b.data[idx] * 256.0 - 128.0;
+                let rgb = lab_to_linear_rgb([
+                    lab_l[idx],
+                    a_orig + (a_sm - a_orig) * t,
+                    b_orig + (b_sm - b_orig) * t,
+                ]);
+                [rgb[0], rgb[1], rgb[2], orig[3]]
+            })
+            .collect();
+        cur = LinearImage::from_pixels(w, h, pixels)?;
+    }
+
+    Ok(cur)
+}
+
+/// Estimate robust trimmed-mean CIE Lab `(L*, a*, b*)` inside a protected skin mask,
+/// excluding specular highlights (`L* > 90`) and deep shadows (`L* < 20`).
+fn estimate_robust_skin_lab(src: &LinearImage, skin_mask: &MaskBuffer) -> Option<[f32; 3]> {
+    let mut ls = Vec::new();
+    let mut as_ = Vec::new();
+    let mut bs = Vec::new();
+
+    for (idx, px) in src.pixels.iter().enumerate() {
+        if skin_mask.data[idx] < 0.5 {
+            continue;
+        }
+        let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+        if (20.0..=90.0).contains(&lab[0]) {
+            ls.push(lab[0]);
+            as_.push(lab[1]);
+            bs.push(lab[2]);
+        }
+    }
+    if ls.len() < 16 {
+        return None;
+    }
+
+    fn trimmed_mean(vals: &mut [f32]) -> f32 {
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let trim = vals.len() / 5; // 20% trimmed mean
+        let slice = &vals[trim..vals.len() - trim];
+        let sum: f64 = slice.iter().map(|&v| v as f64).sum();
+        (sum / slice.len().max(1) as f64) as f32
+    }
+
+    Some([
+        trimmed_mean(&mut ls),
+        trimmed_mean(&mut as_),
+        trimmed_mean(&mut bs),
+    ])
+}
+
+/// Stage 2b-unify: Perceptual CIE Lab skin-tone unification.
+///
+/// Shifts low-frequency `(a*, b*)` and gently `L*` toward either the subject's own robust
+/// skin median (removing local blotches/redness) or an external reference subject's skin tone
+/// while preserving high-frequency pores and 3D facial shading.
+fn apply_skin_tone_unify(
+    src: &LinearImage,
+    skin_mask: &MaskBuffer,
+    cfg: &SkinUnifyConfig,
+    reference_lab: Option<[f32; 3]>,
+    radius: usize,
+) -> Result<LinearImage> {
+    let target = match reference_lab.or_else(|| estimate_robust_skin_lab(src, skin_mask)) {
+        Some(t) => t,
+        None => return Ok(src.clone()),
+    };
+
+    let w = src.width;
+    let h = src.height;
+    let n = (w as usize) * (h as usize);
+    let guidance = src.to_luma_mask();
+
+    let mut lab_l = Vec::with_capacity(n);
+    let mut lab_a = Vec::with_capacity(n);
+    let mut lab_b = Vec::with_capacity(n);
+    for px in &src.pixels {
+        let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+        lab_l.push((lab[0] / 100.0).clamp(0.0, 1.0));
+        lab_a.push(((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0));
+        lab_b.push(((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0));
+    }
+
+    let r_low = (radius * 2).clamp(4, 64);
+    let low_l = guided_filter(
+        &guidance,
+        &MaskBuffer {
+            width: w,
+            height: h,
+            data: lab_l.clone(),
+        },
+        r_low,
+        0.04,
+    )?;
+    let low_a = guided_filter(
+        &guidance,
+        &MaskBuffer {
+            width: w,
+            height: h,
+            data: lab_a.clone(),
+        },
+        r_low,
+        0.03,
+    )?;
+    let low_b = guided_filter(
+        &guidance,
+        &MaskBuffer {
+            width: w,
+            height: h,
+            data: lab_b.clone(),
+        },
+        r_low,
+        0.03,
+    )?;
+
+    let strength = cfg.strength;
+    let c_w = cfg.chroma_unify * strength;
+    let l_w = cfg.luma_unify * strength;
 
     let pixels: Vec<[f32; 4]> = (0..n)
         .into_par_iter()
         .map(|idx| {
             let orig = src.pixels[idx];
-            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+            let sw = skin_mask.data[idx];
             if sw <= 1e-4 {
                 return orig;
             }
+            let l_cur = lab_l[idx] * 100.0;
+            let a_cur = lab_a[idx] * 256.0 - 128.0;
+            let b_cur = lab_b[idx] * 256.0 - 128.0;
 
-            let hi_r = orig[0] - low_r.data[idx];
-            let hi_g = orig[1] - low_g.data[idx];
-            let hi_b = orig[2] - low_b.data[idx];
+            let ll = low_l.data[idx] * 100.0;
+            let la = low_a.data[idx] * 256.0 - 128.0;
+            let lb = low_b.data[idx] * 256.0 - 128.0;
 
-            let base_r = low_r.data[idx] + (even_r.data[idx] - low_r.data[idx]) * evenness;
-            let base_g = low_g.data[idx] + (even_g.data[idx] - low_g.data[idx]) * evenness;
-            let base_b = low_b.data[idx] + (even_b.data[idx] - low_b.data[idx]) * evenness;
+            // Gate highlights/deep shadows so 3D shading and speculars never flatten
+            let tone_gate = smoothstep(18.0, 32.0, l_cur) * (1.0 - smoothstep(82.0, 94.0, l_cur));
+            let dl = ((target[0] - ll) * l_w * sw * tone_gate).clamp(-10.0, 10.0);
+            let da = ((target[1] - la) * c_w * sw * tone_gate).clamp(-14.0, 14.0);
+            let db = ((target[2] - lb) * c_w * sw * tone_gate).clamp(-14.0, 14.0);
 
-            let mut detail_scale = tex_preserve;
-            if blemish_cfg.enabled
-                && let Some(bm) = blemish_mask
-            {
-                let b_score = bm.data[idx];
-                if b_score > blemish_cfg.threshold {
-                    let norm = ((b_score - blemish_cfg.threshold)
-                        / (1.0 - blemish_cfg.threshold).max(1e-4))
-                    .clamp(0.0, 1.0);
-                    detail_scale *= 1.0 - norm * blemish_cfg.strength;
-                }
-            }
-
-            let ret_r = (base_r + hi_r * detail_scale).max(0.0);
-            let ret_g = (base_g + hi_g * detail_scale).max(0.0);
-            let ret_b = (base_b + hi_b * detail_scale).max(0.0);
-
-            [
-                orig[0] + (ret_r - orig[0]) * sw,
-                orig[1] + (ret_g - orig[1]) * sw,
-                orig[2] + (ret_b - orig[2]) * sw,
-                orig[3],
-            ]
+            let rgb = lab_to_linear_rgb([
+                (l_cur + dl).clamp(0.0, 100.0),
+                a_cur + da,
+                b_cur + db,
+            ]);
+            [rgb[0], rgb[1], rgb[2], orig[3]]
         })
         .collect();
 
@@ -934,7 +1300,21 @@ fn apply_localized_feature_retouch_params(
     masks: &PatchMasks<'_>,
 ) -> Result<LinearImage> {
     let eye_strength = retouch.eye_brighten;
+    let eye_detail = &retouch.eye_detail;
     let teeth_strength = retouch.teeth_whiten;
+    let lip_retouch = &retouch.lip_retouch;
+
+    // Precompute local luminance blur only if iris clarity or lip wrinkle smoothing is requested
+    let need_luma_blur = (eye_detail.iris_clarity > 1e-4 && masks.eye.is_some())
+        || (lip_retouch.wrinkle_smooth > 1e-4 && masks.lip.is_some());
+    let (luma_buf, luma_low) = if need_luma_blur {
+        let luma = src.to_luma_mask();
+        let r = ((src.short_edge() as f32 * 0.008).round() as usize).clamp(2, 12);
+        let low = guided_filter(&luma, &luma, r, 0.015)?;
+        (Some(luma), Some(low))
+    } else {
+        (None, None)
+    };
 
     let pixels: Vec<[f32; 4]> = src
         .pixels
@@ -945,27 +1325,80 @@ fn apply_localized_feature_retouch_params(
             let mut g = orig[1];
             let mut b = orig[2];
 
-            if eye_strength > 1e-4
+            // 1. Layered Eye Retouch (legacy eye_brighten + sclera_whiten + iris_clarity + catchlight_boost)
+            if (eye_strength > 1e-4 || !eye_detail.is_noop())
                 && let Some(em) = masks.eye
             {
                 let ew = em.data[idx];
                 if ew > 1e-3 {
                     let y = linear_luma([r, g, b]);
-                    let sclera_gate = smoothstep(0.06, 0.28, y);
-                    let w = ew * sclera_gate * eye_strength;
-                    let gain = 1.0 + 0.35 * w;
-                    let neutral = linear_luma([r * gain, g * gain, b * gain]);
-                    let desat = 0.25 * w;
-                    r = soft_shoulder(r * gain * (1.0 - desat) + neutral * desat);
-                    g = soft_shoulder(g * gain * (1.0 - desat) + neutral * desat);
-                    b = soft_shoulder(b * gain * (1.0 - desat) + neutral * desat);
+
+                    // 1a. Sclera brightening & capillary redness neutralization
+                    let sclera_eff = eye_strength.max(eye_detail.sclera_whiten);
+                    if sclera_eff > 1e-4 {
+                        let sclera_gate = smoothstep(0.06, 0.28, y);
+                        let w = ew * sclera_gate * sclera_eff;
+                        if eye_detail.sclera_whiten > 1e-4 {
+                            // Neutralize positive red cast (Lab a* > 0) in sclera
+                            let mut lab = linear_rgb_to_lab([r, g, b]);
+                            let red_reduce = ew * sclera_gate * eye_detail.sclera_whiten;
+                            if lab[1] > 0.0 {
+                                lab[1] *= 1.0 - 0.65 * red_reduce;
+                            }
+                            lab[0] = (lab[0] + 5.5 * red_reduce).clamp(0.0, 98.0);
+                            let adj = lab_to_linear_rgb(lab);
+                            r = adj[0];
+                            g = adj[1];
+                            b = adj[2];
+                        }
+                        if eye_strength > 1e-4 {
+                            let w_leg = ew * sclera_gate * eye_strength;
+                            let gain = 1.0 + 0.35 * w_leg;
+                            let neutral = linear_luma([r * gain, g * gain, b * gain]);
+                            let desat = 0.25 * w_leg;
+                            r = soft_shoulder(r * gain * (1.0 - desat) + neutral * desat);
+                            g = soft_shoulder(g * gain * (1.0 - desat) + neutral * desat);
+                            b = soft_shoulder(b * gain * (1.0 - desat) + neutral * desat);
+                        }
+                        let _ = w;
+                    }
+
+                    // 1b. Mid-tone iris ring clarity (local micro-contrast without touching dark pupil or bright sclera)
+                    if eye_detail.iris_clarity > 1e-4
+                        && let (Some(lb), Some(ll)) = (&luma_buf, &luma_low)
+                    {
+                        let iris_gate = smoothstep(0.03, 0.09, y) * (1.0 - smoothstep(0.24, 0.38, y));
+                        let w_iris = ew * iris_gate * eye_detail.iris_clarity;
+                        if w_iris > 1e-4 && y > 1e-4 {
+                            let detail = lb.data[idx] - ll.data[idx];
+                            let y_boost = (y + detail * 1.1 * w_iris).max(0.0);
+                            let scale = (y_boost / y).clamp(0.65, 1.5);
+                            r = soft_shoulder(r * scale);
+                            g = soft_shoulder(g * scale);
+                            b = soft_shoulder(b * scale);
+                        }
+                    }
+
+                    // 1c. Specular catchlight boost
+                    if eye_detail.catchlight_boost > 1e-4 {
+                        let catch_gate = smoothstep(0.35, 0.65, y);
+                        let w_catch = ew * catch_gate * eye_detail.catchlight_boost;
+                        if w_catch > 1e-4 {
+                            let gain = 1.0 + 0.45 * w_catch;
+                            r = soft_shoulder(r * gain);
+                            g = soft_shoulder(g * gain);
+                            b = soft_shoulder(b * gain);
+                        }
+                    }
                 }
             }
 
+            // 2. Lip-Protected Teeth Whitening (prevents desaturating lip border)
             if teeth_strength > 1e-4
                 && let Some(tm) = masks.teeth
             {
-                let tw = tm.data[idx];
+                let lip_prot = masks.lip.map(|lm| lm.data[idx]).unwrap_or(0.0);
+                let tw = tm.data[idx] * (1.0 - lip_prot).clamp(0.0, 1.0);
                 if tw > 1e-3 {
                     let y = linear_luma([r, g, b]);
                     let tooth_gate = smoothstep(0.08, 0.30, y);
@@ -986,6 +1419,35 @@ fn apply_localized_feature_retouch_params(
                     r = srgb_to_linear(srgb[0]);
                     g = srgb_to_linear(srgb[1]);
                     b = srgb_to_linear(srgb[2]);
+                }
+            }
+
+            // 3. Lip Wrinkle Repair & Subtle Moisture Sheen
+            if !lip_retouch.is_noop()
+                && let Some(lm) = masks.lip
+            {
+                let lw = lm.data[idx];
+                if lw > 1e-3 {
+                    let y = linear_luma([r, g, b]);
+                    if lip_retouch.wrinkle_smooth > 1e-4
+                        && let (Some(lb), Some(ll)) = (&luma_buf, &luma_low)
+                        && y > 1e-4
+                    {
+                        let w_wr = lw * lip_retouch.wrinkle_smooth;
+                        let y_target = lb.data[idx] + (ll.data[idx] - lb.data[idx]) * (0.75 * w_wr);
+                        let scale = (y_target / y).clamp(0.7, 1.35);
+                        r = (r * scale).max(0.0);
+                        g = (g * scale).max(0.0);
+                        b = (b * scale).max(0.0);
+                    }
+                    if lip_retouch.moisture_boost > 1e-4 {
+                        let sheen_gate = smoothstep(0.18, 0.52, y);
+                        let w_m = lw * sheen_gate * lip_retouch.moisture_boost;
+                        let gain = 1.0 + 0.25 * w_m;
+                        r = soft_shoulder(r * gain);
+                        g = soft_shoulder(g * gain);
+                        b = soft_shoulder(b * gain);
+                    }
                 }
             }
 
@@ -1427,6 +1889,8 @@ mod tests {
             skin_mask,
             eye_mask: Some(eye_mask),
             teeth_mask: Some(teeth_mask),
+            lip_mask: None,
+            hair_mask: None,
             blemish_mask: None,
             blemish_count: 0,
             faces: Vec::new(),
@@ -1502,6 +1966,8 @@ mod tests {
             skin_mask: MaskBuffer::filled(32, 32, 0.0).unwrap(),
             eye_mask: None,
             teeth_mask: None,
+            lip_mask: None,
+            hair_mask: None,
             blemish_mask: None,
             blemish_count: 0,
             faces: vec![face],
@@ -1580,6 +2046,8 @@ mod tests {
             skin_mask: MaskBuffer::filled(64, 64, 1.0).unwrap(),
             eye_mask: Some(eye_mask),
             teeth_mask: None,
+            lip_mask: None,
+            hair_mask: None,
             blemish_mask: None,
             blemish_count: 0,
             faces: vec![face0, face1],
@@ -1627,6 +2095,232 @@ mod tests {
             "face_1 eye should stay untouched: before={} after={}",
             img.pixels[f1_eye][0],
             out.pixels[f1_eye][0]
+        );
+    }
+
+    #[test]
+    fn p1_blemish_inpainting_restores_surround_skin_color() {
+        let w = 32u32;
+        let h = 32u32;
+        let clean_skin = [0.40, 0.24, 0.16, 1.0];
+        let acne_spot = [0.18, 0.06, 0.05, 1.0];
+        let mut img = LinearImage::new(w, h).unwrap();
+        let mut blemish = MaskBuffer::filled(w, h, 0.0).unwrap();
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                let dx = x as f32 - 16.0;
+                let dy = y as f32 - 16.0;
+                if dx * dx + dy * dy <= 4.0 {
+                    img.pixels[idx] = acne_spot;
+                    blemish.data[idx] = 0.95;
+                } else {
+                    img.pixels[idx] = clean_skin;
+                }
+            }
+        }
+
+        let analysis = luminars_vision::VisionAnalysis {
+            backend_name: "test-p1".into(),
+            skin_mask: MaskBuffer::filled(w, h, 1.0).unwrap(),
+            eye_mask: None,
+            teeth_mask: None,
+            lip_mask: None,
+            hair_mask: None,
+            blemish_mask: Some(blemish),
+            blemish_count: 1,
+            faces: Vec::new(),
+        };
+
+        let mut recipe = Recipe::default();
+        recipe.retouch.auto_blemish_removal.enabled = true;
+        recipe.retouch.auto_blemish_removal.threshold = 0.3;
+        recipe.retouch.auto_blemish_removal.strength = 0.95;
+
+        let out = CpuBackend
+            .render(&RenderInput {
+                image: &img,
+                recipe: &recipe,
+                analysis: Some(&analysis),
+                lut: None,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        let center = out.pixels[(16 * w + 16) as usize];
+        // Center of blemish should now closely match clean surround skin
+        assert!(
+            (center[0] - clean_skin[0]).abs() < 0.06 && (center[1] - clean_skin[1]).abs() < 0.05,
+            "blemish should be inpainted toward surround skin {clean_skin:?}, got {center:?}"
+        );
+    }
+
+    #[test]
+    fn p1_chroma_evenness_smooths_red_blotch_while_preserving_luma_pores() {
+        let w = 32u32;
+        let h = 32u32;
+        let mut img = LinearImage::new(w, h).unwrap();
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                // High-frequency pore checkerboard in L*
+                let pore = if (x + y) % 2 == 0 { 1.5 } else { -1.5 };
+                // Reddish blotch in center (elevated a*)
+                let in_blotch = (12..20).contains(&x) && (12..20).contains(&y);
+                let a = if in_blotch { 26.0 } else { 11.0 };
+                let rgb = lab_to_linear_rgb([65.0 + pore, a, 16.0]);
+                img.pixels[idx] = [rgb[0], rgb[1], rgb[2], 1.0];
+            }
+        }
+
+        let analysis = luminars_vision::VisionAnalysis {
+            backend_name: "test-p1-chroma".into(),
+            skin_mask: MaskBuffer::filled(w, h, 1.0).unwrap(),
+            eye_mask: None,
+            teeth_mask: None,
+            lip_mask: None,
+            hair_mask: None,
+            blemish_mask: None,
+            blemish_count: 0,
+            faces: Vec::new(),
+        };
+
+        let mut recipe = Recipe::default();
+        recipe.retouch.frequency_separation.chroma_evenness = 0.85;
+
+        let out = CpuBackend
+            .render(&RenderInput {
+                image: &img,
+                recipe: &recipe,
+                analysis: Some(&analysis),
+                lut: None,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        let blotch_before = linear_rgb_to_lab([
+            img.pixels[16 * 32 + 16][0],
+            img.pixels[16 * 32 + 16][1],
+            img.pixels[16 * 32 + 16][2],
+        ]);
+        let blotch_after = linear_rgb_to_lab([
+            out.pixels[16 * 32 + 16][0],
+            out.pixels[16 * 32 + 16][1],
+            out.pixels[16 * 32 + 16][2],
+        ]);
+        assert!(
+            blotch_after[1] < blotch_before[1] - 3.0,
+            "chroma_evenness should calm red blotch a*: before={} after={}",
+            blotch_before[1],
+            blotch_after[1]
+        );
+
+        // Luminance pore contrast between adjacent pixels (16,16) and (16,17) must remain intact
+        let neighbor_after = linear_rgb_to_lab([
+            out.pixels[16 * 32 + 17][0],
+            out.pixels[16 * 32 + 17][1],
+            out.pixels[16 * 32 + 17][2],
+        ]);
+        assert!(
+            (blotch_after[0] - neighbor_after[0]).abs() > 2.0,
+            "chroma_evenness must preserve high-frequency L* pores: {} vs {}",
+            blotch_after[0],
+            neighbor_after[0]
+        );
+    }
+
+    #[test]
+    fn p1_skin_tone_unify_and_lip_protected_teeth_retouch() {
+        let w = 32u32;
+        let h = 32u32;
+        let mut img = LinearImage::new(w, h).unwrap();
+        let mut lip_mask = MaskBuffer::filled(w, h, 0.0).unwrap();
+        let mut teeth_mask = MaskBuffer::filled(w, h, 0.0).unwrap();
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                // Left half warmer/redder skin, right half cooler skin
+                let a = if x < 16 { 22.0 } else { 8.0 };
+                let rgb = lab_to_linear_rgb([66.0, a, 18.0]);
+                img.pixels[idx] = [rgb[0], rgb[1], rgb[2], 1.0];
+            }
+        }
+        // Lip region at (4..12, 20..26) with overlapping teeth border at x=8..12
+        for y in 20..26 {
+            for x in 4..12 {
+                let idx = (y * w + x) as usize;
+                img.pixels[idx] = [0.48, 0.14, 0.14, 1.0];
+                lip_mask.data[idx] = 1.0;
+            }
+            for x in 8..16 {
+                let idx = (y * w + x) as usize;
+                teeth_mask.data[idx] = 1.0;
+                if x >= 12 {
+                    // Yellowish teeth pixels outside lips
+                    img.pixels[idx] = [0.45, 0.42, 0.24, 1.0];
+                }
+            }
+        }
+
+        let analysis = luminars_vision::VisionAnalysis {
+            backend_name: "test-p1-unify".into(),
+            skin_mask: MaskBuffer::filled(w, h, 1.0).unwrap(),
+            eye_mask: None,
+            teeth_mask: Some(teeth_mask),
+            lip_mask: Some(lip_mask),
+            hair_mask: None,
+            blemish_mask: None,
+            blemish_count: 0,
+            faces: Vec::new(),
+        };
+
+        let mut recipe = Recipe::default();
+        recipe.retouch.skin_unify.enabled = true;
+        recipe.retouch.skin_unify.strength = 0.85;
+        recipe.retouch.skin_unify.chroma_unify = 0.9;
+        recipe.retouch.teeth_whiten = 0.85;
+
+        let out = CpuBackend
+            .render(&RenderInput {
+                image: &img,
+                recipe: &recipe,
+                analysis: Some(&analysis),
+                lut: None,
+                options: Default::default(),
+            })
+            .unwrap();
+
+        // 1. Skin tone unify should narrow a* gap between left (x=6,y=6) and right (x=26,y=6)
+        let left_lab = linear_rgb_to_lab([
+            out.pixels[6 * 32 + 6][0],
+            out.pixels[6 * 32 + 6][1],
+            out.pixels[6 * 32 + 6][2],
+        ]);
+        let right_lab = linear_rgb_to_lab([
+            out.pixels[6 * 32 + 26][0],
+            out.pixels[6 * 32 + 26][1],
+            out.pixels[6 * 32 + 26][2],
+        ]);
+        assert!(
+            (left_lab[1] - right_lab[1]).abs() < 10.0,
+            "skin_unify should reduce a* spread from 14.0, got {} vs {}",
+            left_lab[1],
+            right_lab[1]
+        );
+
+        // 2. Teeth outside lip mask (x=14, y=22) should whiten (higher blue channel)
+        let tooth_out = out.pixels[22 * 32 + 14];
+        assert!(tooth_out[2] > 0.28, "teeth should whiten, got {tooth_out:?}");
+
+        // 3. Lip pixel overlapped by teeth_mask (x=10, y=22) must be protected from teeth whitening & skin unify
+        let lip_orig = img.pixels[22 * 32 + 10];
+        let lip_out = out.pixels[22 * 32 + 10];
+        assert!(
+            (lip_out[0] - lip_orig[0]).abs() < 0.02 && (lip_out[2] - lip_orig[2]).abs() < 0.02,
+            "lip border must stay protected: before={lip_orig:?} after={lip_out:?}"
         );
     }
 }

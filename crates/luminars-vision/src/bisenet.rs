@@ -55,6 +55,10 @@ pub struct BiSeNetMasks {
     pub eye_mask: MaskBuffer,
     /// Inner mouth / teeth region mask `[0, 1]`.
     pub teeth_mask: MaskBuffer,
+    /// Upper + lower lip mask `[0, 1]`.
+    pub lip_mask: MaskBuffer,
+    /// Hair mask `[0, 1]`.
+    pub hair_mask: MaskBuffer,
     /// Tight normalized face bounding box derived from facial classes (for FaceMesh ROI crop).
     pub face_bbox: Option<NormalizedRect>,
 }
@@ -124,6 +128,8 @@ pub fn postprocess_bisenet(
     let mut skin_raw = vec![0.0f32; hw];
     let mut eye_raw = vec![0.0f32; hw];
     let mut teeth_raw = vec![0.0f32; hw];
+    let mut lip_raw = vec![0.0f32; hw];
+    let mut hair_raw = vec![0.0f32; hw];
 
     // Face bounding box accumulator in model output pixel coordinates
     let mut min_x = out_w;
@@ -173,11 +179,14 @@ pub fn postprocess_bisenet(
                 let p_lips = probs[CelebAClass::UpperLip as usize]
                     + probs[CelebAClass::LowerLip as usize];
                 let p_mouth = probs[CelebAClass::MouthInterior as usize];
+                let p_hair = probs[CelebAClass::Hair as usize];
 
                 // Commercial skin mask: face skin + nose + neck + gently attenuated ears
                 skin_raw[idx] = (p_skin + p_nose + p_neck + 0.5 * p_ears).clamp(0.0, 1.0);
                 eye_raw[idx] = p_eyes.clamp(0.0, 1.0);
                 teeth_raw[idx] = p_mouth.clamp(0.0, 1.0);
+                lip_raw[idx] = p_lips.clamp(0.0, 1.0);
+                hair_raw[idx] = p_hair.clamp(0.0, 1.0);
 
                 // Core face region (excludes neck/hair/cloth) for accurate FaceMesh ROI crop
                 let core_face = p_skin + p_nose + p_eyes + p_brows + p_lips + p_mouth;
@@ -233,6 +242,18 @@ pub fn postprocess_bisenet(
         data: teeth_raw,
     }
     .resize_bilinear(proxy.width, proxy.height)?;
+    let lip_buf = MaskBuffer {
+        width: out_w,
+        height: out_h,
+        data: lip_raw,
+    }
+    .resize_bilinear(proxy.width, proxy.height)?;
+    let hair_buf = MaskBuffer {
+        width: out_w,
+        height: out_h,
+        data: hair_raw,
+    }
+    .resize_bilinear(proxy.width, proxy.height)?;
 
     // Edge-snap semantic masks against proxy luminance via O(N) Guided Filter
     let guidance = proxy.to_luma_mask();
@@ -241,11 +262,15 @@ pub fn postprocess_bisenet(
     let skin_mask = guided_filter(&guidance, &skin_buf, radius, 1.5e-3)?;
     let eye_mask = guided_filter(&guidance, &eye_buf, fine_radius, 1e-3)?;
     let teeth_mask = guided_filter(&guidance, &teeth_buf, fine_radius, 1e-3)?;
+    let lip_mask = guided_filter(&guidance, &lip_buf, fine_radius, 1e-3)?;
+    let hair_mask = guided_filter(&guidance, &hair_buf, radius, 1.5e-3)?;
 
     Ok(BiSeNetMasks {
         skin_mask,
         eye_mask,
         teeth_mask,
+        lip_mask,
+        hair_mask,
         face_bbox,
     })
 }

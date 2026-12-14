@@ -537,18 +537,27 @@ pub mod runtime {
 
         fn analyze_proxy(&self, proxy: &LinearImage) -> Result<VisionAnalysis> {
             // Stage 1: Semantic face parsing via BiSeNet (or heuristic skin fallback)
-            let (skin_mask, eye_mask, teeth_mask, coarse_face_bbox) =
+            let (skin_mask, eye_mask, teeth_mask, lip_mask, hair_mask, coarse_face_bbox) =
                 if let Some(bisenet) = &self.bisenet {
                     let parsed = Self::run_bisenet(bisenet, proxy)?;
                     (
                         parsed.skin_mask,
                         Some(parsed.eye_mask),
                         Some(parsed.teeth_mask),
+                        Some(parsed.lip_mask),
+                        Some(parsed.hair_mask),
                         parsed.face_bbox,
                     )
                 } else {
                     let heur = self.fallback.analyze_proxy(proxy)?;
-                    (heur.skin_mask, heur.eye_mask, heur.teeth_mask, None)
+                    (
+                        heur.skin_mask,
+                        heur.eye_mask,
+                        heur.teeth_mask,
+                        heur.lip_mask,
+                        heur.hair_mask,
+                        None,
+                    )
                 };
 
             // Stage 2: 2-stage ROI-cropped FaceMesh 468-pt landmarks
@@ -581,6 +590,8 @@ pub mod runtime {
                 skin_mask,
                 eye_mask,
                 teeth_mask,
+                lip_mask,
+                hair_mask,
                 blemish_mask: Some(blemish_mask),
                 blemish_count,
                 faces,

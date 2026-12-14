@@ -199,6 +199,30 @@ impl PortraitAnalysis {
                 version: 1,
             });
         }
+        if let Some(ref lips) = vision.lip_mask {
+            masks.register(MaskRecord {
+                id: "global:lips".into(),
+                kind: MaskKind::Lips,
+                subject_id: None,
+                alpha: Arc::new(lips.clone()),
+                ops: vec![MaskOp::Semantic {
+                    provider: vision.backend_name.clone(),
+                }],
+                version: 1,
+            });
+        }
+        if let Some(ref hair) = vision.hair_mask {
+            masks.register(MaskRecord {
+                id: "global:hair".into(),
+                kind: MaskKind::Hair,
+                subject_id: None,
+                alpha: Arc::new(hair.clone()),
+                ops: vec![MaskOp::Semantic {
+                    provider: vision.backend_name.clone(),
+                }],
+                version: 1,
+            });
+        }
         if let Some(ref blemish) = vision.blemish_mask {
             masks.register(MaskRecord {
                 id: "global:blemish".into(),
@@ -212,13 +236,22 @@ impl PortraitAnalysis {
             });
         }
 
-        // Global feature protection mask: union of eyes + teeth (extensible to brows/lips/hair)
-        let global_protect = match (&vision.eye_mask, &vision.teeth_mask) {
-            (Some(e), Some(t)) => Some(union_masks(e, t)),
-            (Some(e), None) => Some(e.clone()),
-            (None, Some(t)) => Some(t.clone()),
-            (None, None) => None,
-        };
+        // Global feature protection mask: union of eyes + teeth + lips + hair
+        let mut global_protect: Option<MaskBuffer> = None;
+        for m in [
+            vision.eye_mask.as_ref(),
+            vision.teeth_mask.as_ref(),
+            vision.lip_mask.as_ref(),
+            vision.hair_mask.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            global_protect = Some(match global_protect {
+                Some(acc) => union_masks(&acc, m),
+                None => m.clone(),
+            });
+        }
         if let Some(prot) = global_protect.as_ref() {
             masks.register(MaskRecord {
                 id: "global:feature_protect".into(),
@@ -258,6 +291,10 @@ impl PortraitAnalysis {
             if vision.teeth_mask.is_some() {
                 capabilities.push("teeth_whiten".to_string());
             }
+            if vision.lip_mask.is_some() {
+                capabilities.push("lip_retouch".to_string());
+            }
+            capabilities.push("skin_unify".to_string());
 
             let mut warnings = Vec::new();
             if quality.landmark_confidence < 0.6 {
@@ -304,6 +341,26 @@ impl PortraitAnalysis {
                     kind: MaskKind::Teeth,
                     subject_id: Some(sid.clone()),
                     alpha: Arc::new(intersect_masks(teeth, &region)),
+                    ops: vec![MaskOp::Intersect],
+                    version: 1,
+                });
+            }
+            if let Some(ref lips) = vision.lip_mask {
+                masks.register(MaskRecord {
+                    id: format!("subject:{sid}:lips"),
+                    kind: MaskKind::Lips,
+                    subject_id: Some(sid.clone()),
+                    alpha: Arc::new(intersect_masks(lips, &region)),
+                    ops: vec![MaskOp::Intersect],
+                    version: 1,
+                });
+            }
+            if let Some(ref hair) = vision.hair_mask {
+                masks.register(MaskRecord {
+                    id: format!("subject:{sid}:hair"),
+                    kind: MaskKind::Hair,
+                    subject_id: Some(sid.clone()),
+                    alpha: Arc::new(intersect_masks(hair, &region)),
                     ops: vec![MaskOp::Intersect],
                     version: 1,
                 });
@@ -356,6 +413,12 @@ impl PortraitAnalysis {
         } else {
             missing_capabilities.push("teeth_whiten".to_string());
         }
+        if vision.lip_mask.is_some() {
+            global_capabilities.push("lip_retouch".to_string());
+        } else {
+            missing_capabilities.push("lip_retouch".to_string());
+        }
+        global_capabilities.push("skin_unify".to_string());
         if !vision.faces.is_empty() {
             global_capabilities.push("subject_retouch".to_string());
             global_capabilities.push("liquify".to_string());
@@ -568,6 +631,8 @@ mod tests {
             skin_mask,
             eye_mask: Some(eye_mask),
             teeth_mask: None,
+            lip_mask: None,
+            hair_mask: None,
             blemish_mask: None,
             blemish_count: 0,
             faces,

@@ -86,6 +86,8 @@ fn make_synthetic_scene(w: u32, h: u32) -> (LinearImage, VisionAnalysis, Lut3D) 
         skin_mask: skin,
         eye_mask: Some(eye),
         teeth_mask: Some(teeth),
+        lip_mask: None,
+        hair_mask: None,
         blemish_mask: Some(blemish),
         blemish_count: 1,
         faces: vec![face],

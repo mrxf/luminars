@@ -520,14 +520,82 @@ pub struct DenoiseConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct RetouchPipeline {
-    /// Automatic isolated skin blemish attenuation / inpainting.
+    /// Automatic isolated skin blemish attenuation / surround-matched local inpainting.
     pub auto_blemish_removal: BlemishRemovalConfig,
     /// Edge-preserving Frequency Separation skin smoothing (high-frequency pore preservation).
     pub frequency_separation: FrequencySeparationConfig,
+    /// Perceptual CIE Lab skin-tone unification (removes blotchy redness/yellowing or aligns across subjects).
+    pub skin_unify: SkinUnifyConfig,
     /// Brighten sclera / catchlights inside semantic eye mask (`[0.0, 1.0]`).
     pub eye_brighten: f32,
-    /// Neutralize yellow cast and lift luminance inside teeth mask (`[0.0, 1.0]`).
+    /// Layered eye retouching (sclera redness removal, iris clarity, specular catchlight boost).
+    pub eye_detail: EyeRetouchConfig,
+    /// Neutralize yellow cast and lift luminance inside teeth mask (`[0.0, 1.0]`, lip-protected).
     pub teeth_whiten: f32,
+    /// Lip texture refinement (vertical lip-wrinkle smoothing & subtle moisture sheen).
+    pub lip_retouch: LipRetouchConfig,
+}
+
+/// Perceptual CIE Lab skin-tone unification controls.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct SkinUnifyConfig {
+    pub enabled: bool,
+    /// Overall unification blend strength (`[0.0, 1.0]`, default `0.35`).
+    pub strength: f32,
+    /// Chroma (`a*`/`b*`) unification factor (`[0.0, 1.0]`, default `0.75`).
+    pub chroma_unify: f32,
+    /// Gentle low-frequency luminance (`L*`) equalization (`[0.0, 1.0]`, default `0.20`).
+    pub luma_unify: f32,
+    /// Optional reference subject ID (e.g. `"face_0"`) for multi-person skin-tone alignment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_subject: Option<String>,
+}
+
+impl Default for SkinUnifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.35,
+            chroma_unify: 0.75,
+            luma_unify: 0.20,
+            reference_subject: None,
+        }
+    }
+}
+
+/// Layered eye retouch controls (sclera, iris, catchlights).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct EyeRetouchConfig {
+    /// Sclera whitening & capillary redness neutralization (`[0.0, 1.0]`).
+    pub sclera_whiten: f32,
+    /// Mid-tone iris ring clarity / micro-contrast (`[0.0, 1.0]`).
+    pub iris_clarity: f32,
+    /// Specular catchlight sparkle boost (`[0.0, 1.0]`).
+    pub catchlight_boost: f32,
+}
+
+impl EyeRetouchConfig {
+    pub fn is_noop(&self) -> bool {
+        self.sclera_whiten < 1e-4 && self.iris_clarity < 1e-4 && self.catchlight_boost < 1e-4
+    }
+}
+
+/// Localized lip texture & moisture controls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct LipRetouchConfig {
+    /// Smooth fine lip wrinkles while preserving lip contour (`[0.0, 1.0]`).
+    pub wrinkle_smooth: f32,
+    /// Subtle specular moisture lift inside lip mask (`[0.0, 1.0]`).
+    pub moisture_boost: f32,
+}
+
+impl LipRetouchConfig {
+    pub fn is_noop(&self) -> bool {
+        self.wrinkle_smooth < 1e-4 && self.moisture_boost < 1e-4
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -555,6 +623,8 @@ impl Default for BlemishRemovalConfig {
 pub struct FrequencySeparationConfig {
     /// Low-frequency skin tone & shading smoothing strength (`[0.0, 1.0]`).
     pub skin_evenness: f32,
+    /// Separate CIE Lab `a*/b*` chroma blotch smoothing (`[0.0, 1.0]`, preserves luminance pores).
+    pub chroma_evenness: f32,
     /// Fraction of high-frequency skin pores/micro-texture preserved (`[0.0, 1.0]`, commercial default ~0.85).
     pub texture_preserve: f32,
     /// Resolution-independent separation radius as a fraction of image short edge (`[0.002, 0.05]`).
@@ -565,6 +635,7 @@ impl Default for FrequencySeparationConfig {
     fn default() -> Self {
         Self {
             skin_evenness: 0.0,
+            chroma_evenness: 0.0,
             texture_preserve: 0.85,
             radius_ratio: 0.012,
         }
@@ -691,10 +762,18 @@ impl SubjectPortraitRecipe {
         let s = self.strength_scale;
         r.frequency_separation.skin_evenness =
             (r.frequency_separation.skin_evenness * s).clamp(0.0, 1.0);
+        r.frequency_separation.chroma_evenness =
+            (r.frequency_separation.chroma_evenness * s).clamp(0.0, 1.0);
         r.auto_blemish_removal.strength =
             (r.auto_blemish_removal.strength * s).clamp(0.0, 1.0);
+        r.skin_unify.strength = (r.skin_unify.strength * s).clamp(0.0, 1.0);
         r.eye_brighten = (r.eye_brighten * s).clamp(0.0, 1.0);
+        r.eye_detail.sclera_whiten = (r.eye_detail.sclera_whiten * s).clamp(0.0, 1.0);
+        r.eye_detail.iris_clarity = (r.eye_detail.iris_clarity * s).clamp(0.0, 1.0);
+        r.eye_detail.catchlight_boost = (r.eye_detail.catchlight_boost * s).clamp(0.0, 1.0);
         r.teeth_whiten = (r.teeth_whiten * s).clamp(0.0, 1.0);
+        r.lip_retouch.wrinkle_smooth = (r.lip_retouch.wrinkle_smooth * s).clamp(0.0, 1.0);
+        r.lip_retouch.moisture_boost = (r.lip_retouch.moisture_boost * s).clamp(0.0, 1.0);
         Some(r)
     }
 
@@ -730,6 +809,12 @@ where
         1.0,
     )?;
     check(
+        &format!("{prefix}.frequency_separation.chroma_evenness"),
+        r.frequency_separation.chroma_evenness,
+        0.0,
+        1.0,
+    )?;
+    check(
         &format!("{prefix}.frequency_separation.texture_preserve"),
         r.frequency_separation.texture_preserve,
         0.0,
@@ -741,8 +826,56 @@ where
         0.002,
         0.05,
     )?;
+    check(
+        &format!("{prefix}.skin_unify.strength"),
+        r.skin_unify.strength,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.skin_unify.chroma_unify"),
+        r.skin_unify.chroma_unify,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.skin_unify.luma_unify"),
+        r.skin_unify.luma_unify,
+        0.0,
+        1.0,
+    )?;
     check(&format!("{prefix}.eye_brighten"), r.eye_brighten, 0.0, 1.0)?;
+    check(
+        &format!("{prefix}.eye_detail.sclera_whiten"),
+        r.eye_detail.sclera_whiten,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.eye_detail.iris_clarity"),
+        r.eye_detail.iris_clarity,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.eye_detail.catchlight_boost"),
+        r.eye_detail.catchlight_boost,
+        0.0,
+        1.0,
+    )?;
     check(&format!("{prefix}.teeth_whiten"), r.teeth_whiten, 0.0, 1.0)?;
+    check(
+        &format!("{prefix}.lip_retouch.wrinkle_smooth"),
+        r.lip_retouch.wrinkle_smooth,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.lip_retouch.moisture_boost"),
+        r.lip_retouch.moisture_boost,
+        0.0,
+        1.0,
+    )?;
     Ok(())
 }
 

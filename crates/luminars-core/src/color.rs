@@ -74,6 +74,48 @@ pub fn linear_rgb_to_lab(rgb: [f32; 3]) -> [f32; 3] {
     xyz_to_lab(linear_rgb_to_xyz(rgb))
 }
 
+/// Convert CIE L*a*b* (`L*` in `[0, 100]`, `a*`/`b*` roughly `[-128, 127]`) to CIE XYZ (D65).
+#[inline]
+pub fn lab_to_xyz(lab: [f32; 3]) -> [f32; 3] {
+    const XN: f32 = 0.950_47;
+    const YN: f32 = 1.000_00;
+    const ZN: f32 = 1.088_83;
+    const DELTA: f32 = 6.0 / 29.0;
+    const DELTA2_3: f32 = 3.0 * DELTA * DELTA;
+
+    #[inline]
+    fn f_inv(t: f32) -> f32 {
+        if t > DELTA {
+            t * t * t
+        } else {
+            DELTA2_3 * (t - 4.0 / 29.0)
+        }
+    }
+
+    let fy = (lab[0] + 16.0) / 116.0;
+    let fx = fy + lab[1] / 500.0;
+    let fz = fy - lab[2] / 200.0;
+
+    [XN * f_inv(fx), YN * f_inv(fy), ZN * f_inv(fz)]
+}
+
+/// Convert CIE XYZ (D65) back to linear Rec.709 RGB (clamped non-negative).
+#[inline]
+pub fn xyz_to_linear_rgb(xyz: [f32; 3]) -> [f32; 3] {
+    let [x, y, z] = xyz;
+    [
+        (3.240_454_2 * x - 1.537_138_5 * y - 0.498_531_4 * z).max(0.0),
+        (-0.969_266_0 * x + 1.876_010_8 * y + 0.041_556_0 * z).max(0.0),
+        (0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z).max(0.0),
+    ]
+}
+
+/// Direct conversion from CIE L*a*b* back to linear Rec.709 RGB.
+#[inline]
+pub fn lab_to_linear_rgb(lab: [f32; 3]) -> [f32; 3] {
+    xyz_to_linear_rgb(lab_to_xyz(lab))
+}
+
 /// Convert gamma-encoded RGB `[0, 1]` to HSL (`H` in `[0, 360)`, `S` in `[0, 1]`, `L` in `[0, 1]`).
 #[inline]
 pub fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
@@ -167,6 +209,26 @@ mod tests {
         assert!((lab[0] - 100.0).abs() < 0.05);
         assert!(lab[1].abs() < 0.05);
         assert!(lab[2].abs() < 0.05);
+    }
+
+    #[test]
+    fn lab_linear_rgb_roundtrip() {
+        for rgb in [
+            [0.36, 0.19, 0.12],
+            [0.05, 0.08, 0.22],
+            [0.85, 0.72, 0.65],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ] {
+            let lab = linear_rgb_to_lab(rgb);
+            let back = lab_to_linear_rgb(lab);
+            for i in 0..3 {
+                assert!(
+                    (rgb[i] - back[i]).abs() < 1e-3,
+                    "Lab roundtrip mismatch for {rgb:?}: got {back:?}"
+                );
+            }
+        }
     }
 
     #[test]
