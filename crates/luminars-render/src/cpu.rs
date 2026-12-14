@@ -1233,63 +1233,135 @@ fn apply_frequency_separation_params(
     let tex_preserve = retouch.frequency_separation.texture_preserve;
     let blemish_cfg = &retouch.auto_blemish_removal;
 
-    // 1. Optional surround-matched blemish inpainting (clean neighbor ring interpolation)
-    let working = if blemish_cfg.enabled
-        && blemish_cfg.strength > 1e-4
-        && let Some(bm) = blemish_mask
-    {
-        let inpaint_radius = (radius / 2).clamp(3, 14);
-        let mut clean_w = vec![0.0f32; n];
-        let mut wr = vec![0.0f32; n];
-        let mut wg = vec![0.0f32; n];
-        let mut wb = vec![0.0f32; n];
-        let mut b_blend = vec![0.0f32; n];
-
-        for idx in 0..n {
-            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(1.0);
-            let b_score = bm.data[idx];
-            let norm = if b_score > blemish_cfg.threshold {
-                ((b_score - blemish_cfg.threshold) / (1.0 - blemish_cfg.threshold).max(1e-4))
-                    .clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            b_blend[idx] = norm * blemish_cfg.strength * sw;
-            // Weight clean surrounding skin pixels heavily, exclude blemish core
-            let cw = (1.0 - norm).powi(2) * sw.max(0.05);
-            clean_w[idx] = cw;
-            let p = src.pixels[idx];
-            wr[idx] = p[0] * cw;
-            wg[idx] = p[1] * cw;
-            wb[idx] = p[2] * cw;
+    // 1. Full-resolution multi-scale acne/blemish detection + 2-pass surround-matched inpainting
+    //    Runs at full target resolution inside the feature-protected skin_mask so even small
+    //    full-body faces (where proxy-res acne is 1px) get crisp, complete acne removal without
+    //    touching protected eyes/lips/hair.
+    let working = if blemish_cfg.enabled && blemish_cfg.strength > 1e-4 {
+        let mut combined_blemish = vec![0.0f32; n];
+        if let Some(bm) = blemish_mask {
+            for idx in 0..n {
+                combined_blemish[idx] = bm.data[idx];
+            }
         }
 
-        let sum_w = box_filter(&clean_w, wu, hu, inpaint_radius);
-        let sum_r = box_filter(&wr, wu, hu, inpaint_radius);
-        let sum_g = box_filter(&wg, wu, hu, inpaint_radius);
-        let sum_b = box_filter(&wb, wu, hu, inpaint_radius);
+        // Compute full-resolution green-channel DoG + Lab a* redness spike strictly inside protected skin
+        let mut green = Vec::with_capacity(n);
+        let mut lab_a = Vec::with_capacity(n);
+        for px in &src.pixels {
+            green.push(linear_to_srgb(px[1]));
+            lab_a.push(linear_rgb_to_lab([px[0], px[1], px[2]])[1]);
+        }
+        let r_small = (radius / 6).clamp(1, 2);
+        let r_med = (radius / 2).clamp(4, 10);
+        let r_large = radius.clamp(8, 18);
 
-        let pixels: Vec<[f32; 4]> = (0..n)
-            .into_par_iter()
-            .map(|idx| {
-                let orig = src.pixels[idx];
-                let t = b_blend[idx];
-                if t <= 1e-4 || sum_w[idx] <= 1e-5 {
-                    return orig;
-                }
-                let inv = 1.0 / sum_w[idx];
-                let fill_r = sum_r[idx] * inv;
-                let fill_g = sum_g[idx] * inv;
-                let fill_b = sum_b[idx] * inv;
-                [
-                    (orig[0] + (fill_r - orig[0]) * t).max(0.0),
-                    (orig[1] + (fill_g - orig[1]) * t).max(0.0),
-                    (orig[2] + (fill_b - orig[2]) * t).max(0.0),
-                    orig[3],
-                ]
-            })
-            .collect();
-        LinearImage::from_pixels(w, h, pixels)?
+        let g_small = box_filter(&green, wu, hu, r_small);
+        let g_med = box_filter(&green, wu, hu, r_med);
+        let g_large = box_filter(&green, wu, hu, r_large);
+
+        let a_small = box_filter(&lab_a, wu, hu, r_small);
+        let a_med = box_filter(&lab_a, wu, hu, r_med);
+        let a_large = box_filter(&lab_a, wu, hu, r_large);
+
+        for idx in 0..n {
+            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+            if sw < 0.35 {
+                combined_blemish[idx] = 0.0;
+                continue;
+            }
+            // Multi-scale dark-spot deficit (hemoglobin absorbs green)
+            let g_def = (g_med[idx] - g_small[idx])
+                .max(g_large[idx] - g_small[idx])
+                .max(0.0);
+            let dark_score = smoothstep(0.022, 0.075, g_def);
+
+            // Multi-scale local Lab a* redness spike (catches red acne & post-acne marks cleanly!)
+            let a_spike = (a_small[idx] - a_med[idx])
+                .max(a_small[idx] - a_large[idx])
+                .max(0.0);
+            let red_score = smoothstep(1.8, 5.8, a_spike);
+
+            // Combine: inflamed red spots trigger strongly even if not very dark; dark spots also trigger
+            let full_res_score = (red_score.max(dark_score * 0.85)
+                + 0.35 * (red_score * dark_score))
+                .clamp(0.0, 1.0)
+                * sw;
+
+            combined_blemish[idx] = combined_blemish[idx].max(full_res_score) * sw;
+        }
+
+        // Threshold and softly dilate blemish cores by 1-2px so reddish acne halos are also removed
+        let mut core_mask = vec![0.0f32; n];
+        for idx in 0..n {
+            let b_score = combined_blemish[idx];
+            if b_score > blemish_cfg.threshold {
+                core_mask[idx] = ((b_score - blemish_cfg.threshold)
+                    / (1.0 - blemish_cfg.threshold).max(1e-4))
+                .clamp(0.0, 1.0);
+            }
+        }
+        let dilate_r = (radius / 5).clamp(1, 3);
+        let dilated = box_filter(&core_mask, wu, hu, dilate_r);
+        let mut b_blend = vec![0.0f32; n];
+        for idx in 0..n {
+            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+            let m = core_mask[idx].max((dilated[idx] * 1.9).clamp(0.0, 1.0));
+            b_blend[idx] = m * blemish_cfg.strength * sw;
+        }
+
+        // 2-pass clean-surround inpainting (removes both small 2px dots and larger 8-12px pimples cleanly)
+        let mut cur_pixels = src.pixels.clone();
+        for pass in 0..2 {
+            let inpaint_radius = if pass == 0 {
+                (radius / 2).clamp(4, 14)
+            } else {
+                (radius * 3 / 4).clamp(6, 18)
+            };
+            let mut clean_w = vec![0.0f32; n];
+            let mut wr = vec![0.0f32; n];
+            let mut wg = vec![0.0f32; n];
+            let mut wb = vec![0.0f32; n];
+
+            for idx in 0..n {
+                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(1.0);
+                let b_norm = b_blend[idx];
+                // Strictly exclude blemish pixels from contributing to the surround fill
+                let cw = (1.0 - b_norm).powi(3) * sw;
+                clean_w[idx] = cw;
+                let p = cur_pixels[idx];
+                wr[idx] = p[0] * cw;
+                wg[idx] = p[1] * cw;
+                wb[idx] = p[2] * cw;
+            }
+
+            let sum_w = box_filter(&clean_w, wu, hu, inpaint_radius);
+            let sum_r = box_filter(&wr, wu, hu, inpaint_radius);
+            let sum_g = box_filter(&wg, wu, hu, inpaint_radius);
+            let sum_b = box_filter(&wb, wu, hu, inpaint_radius);
+
+            cur_pixels = (0..n)
+                .into_par_iter()
+                .map(|idx| {
+                    let orig = cur_pixels[idx];
+                    let t = b_blend[idx];
+                    if t <= 1e-4 || sum_w[idx] <= 1e-5 {
+                        return orig;
+                    }
+                    let inv = 1.0 / sum_w[idx];
+                    let fill_r = sum_r[idx] * inv;
+                    let fill_g = sum_g[idx] * inv;
+                    let fill_b = sum_b[idx] * inv;
+                    [
+                        (orig[0] + (fill_r - orig[0]) * t).max(0.0),
+                        (orig[1] + (fill_g - orig[1]) * t).max(0.0),
+                        (orig[2] + (fill_b - orig[2]) * t).max(0.0),
+                        orig[3],
+                    ]
+                })
+                .collect();
+        }
+        LinearImage::from_pixels(w, h, cur_pixels)?
     } else {
         src.clone()
     };
@@ -1297,12 +1369,12 @@ fn apply_frequency_separation_params(
     // 2. Linear-light Guided Filter Frequency Separation (luma/base evenness + pore preservation)
     let mut cur = if evenness > 1e-4 {
         let guidance = working.to_luma_mask();
-        let (low_r, low_g, low_b) = guided_filter_rgb(&working, &guidance, radius, 0.015)?;
+        let (low_r, low_g, low_b) = guided_filter_rgb(&working, &guidance, radius, 0.012)?;
 
-        let smooth_radius = (radius * 2).min(64);
-        let even_r = guided_filter(&guidance, &low_r, smooth_radius, 0.04)?;
-        let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.04)?;
-        let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.04)?;
+        let smooth_radius = ((radius as f32 * 2.5).round() as usize).clamp(4, 64);
+        let even_r = guided_filter(&guidance, &low_r, smooth_radius, 0.06)?;
+        let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.06)?;
+        let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.06)?;
 
         let pixels: Vec<[f32; 4]> = (0..n)
             .into_par_iter()
