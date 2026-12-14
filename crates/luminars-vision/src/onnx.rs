@@ -674,11 +674,29 @@ pub mod runtime {
         }
 
         fn analyze_proxy(&self, proxy: &LinearImage) -> Result<VisionAnalysis> {
-            // Stage 0: BlazeFace short-range multi-face & small-face detection
-            let detected_boxes = match &self.detector {
+            // Stage 0a: BlazeFace short-range multi-face & small-face detection
+            let mut detected_boxes = match &self.detector {
                 Some(det) => Self::run_blazeface(det, proxy)?,
                 None => Vec::new(),
             };
+
+            // Stage 0b: Multi-person COCO-17 body pose detection (runs early so tiny full-body
+            // faces missed by 128x128 BlazeFace can still seed ROI BiSeNet & FaceMesh!)
+            let bodies = match &self.pose {
+                Some(pose_model) => Self::run_pose(pose_model, proxy)?,
+                None => Vec::new(),
+            };
+
+            if detected_boxes.is_empty() && !bodies.is_empty() {
+                for body in &bodies {
+                    if let Some(bbox) = face_bbox_from_body_pose(body) {
+                        detected_boxes.push(BlazeFaceDetection {
+                            confidence: body.confidence,
+                            bbox,
+                        });
+                    }
+                }
+            }
 
             // Determine whether to run per-face ROI BiSeNet (multi-person or full-body small face)
             let use_roi_bisenet = !detected_boxes.is_empty()
@@ -792,14 +810,75 @@ pub mod runtime {
                 }
             }
 
-            // Stage 3: Isolated blemish detection strictly inside the semantic skin mask
-            let (blemish_mask, blemish_count) = detect_blemish_candidates(proxy, &skin_mask);
-
-            // Stage 4: Multi-person COCO-17 body pose detection (for body reshape & collarbone sculpting)
-            let bodies = match &self.pose {
-                Some(pose_model) => Self::run_pose(pose_model, proxy)?,
-                None => Vec::new(),
+            // Stage 3: Isolated blemish detection strictly inside feature-protected skin mask
+            // (excludes eyes, lips, teeth, and hair so tiny-face pupils are never flagged as blemishes)
+            let blemish_skin = {
+                let mut prot: Option<MaskBuffer> = None;
+                for m in [
+                    eye_mask.as_ref(),
+                    teeth_mask.as_ref(),
+                    lip_mask.as_ref(),
+                    hair_mask.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    prot = Some(match prot {
+                        Some(acc) => crate::portrait::union_masks(&acc, m),
+                        None => m.clone(),
+                    });
+                }
+                match prot {
+                    Some(p) => {
+                        // Slightly expand feature protection by 2px so eye/lash rims stay 100% safe
+                        let expanded = crate::mask_ops::box_filter(
+                            &p.data,
+                            p.width as usize,
+                            p.height as usize,
+                            2,
+                        );
+                        let prot_exp = MaskBuffer {
+                            width: p.width,
+                            height: p.height,
+                            data: expanded
+                                .into_iter()
+                                .zip(p.data.iter())
+                                .map(|(e, &orig)| (e * 2.2).max(orig).clamp(0.0, 1.0))
+                                .collect(),
+                        };
+                        crate::portrait::subtract_mask(&skin_mask, &prot_exp, 1.0)
+                    }
+                    None => skin_mask.clone(),
+                }
             };
+            let (mut blemish_mask, blemish_count) = detect_blemish_candidates(proxy, &blemish_skin);
+
+            // Hard landmark-based eye/mouth guard on BOTH skin_mask and blemish_mask so tiny
+            // full-body pupils and lips can never be smoothed or inpainted even when BiSeNet
+            // misses an 8px eye on a small face.
+            let mut skin_mask = skin_mask;
+            for face in &faces {
+                let fw = face.bbox.width.max(0.02);
+                let fh = face.bbox.height.max(0.02);
+                let cx = face.bbox.x + fw * 0.5;
+                let y0 = face.bbox.y;
+                let find = |name: &str, fb: [f32; 2]| -> [f32; 2] {
+                    face.anchors
+                        .iter()
+                        .find(|a| a.name == name)
+                        .map(|a| [a.position.x, a.position.y])
+                        .unwrap_or(fb)
+                };
+                let eye_l = find("left_eye_center", [cx - fw * 0.20, y0 + fh * 0.38]);
+                let eye_r = find("right_eye_center", [cx + fw * 0.20, y0 + fh * 0.38]);
+                let mouth = [cx, y0 + fh * 0.74];
+                zero_mask_ellipse(&mut skin_mask, eye_l, fw * 0.14, fh * 0.08);
+                zero_mask_ellipse(&mut skin_mask, eye_r, fw * 0.14, fh * 0.08);
+                zero_mask_ellipse(&mut skin_mask, mouth, fw * 0.20, fh * 0.08);
+                zero_mask_ellipse(&mut blemish_mask, eye_l, fw * 0.16, fh * 0.10);
+                zero_mask_ellipse(&mut blemish_mask, eye_r, fw * 0.16, fh * 0.10);
+                zero_mask_ellipse(&mut blemish_mask, mouth, fw * 0.22, fh * 0.10);
+            }
 
             Ok(VisionAnalysis {
                 backend_name: self.name().to_string(),
@@ -814,6 +893,69 @@ pub mod runtime {
                 bodies,
             })
         }
+    }
+
+    fn zero_mask_ellipse(mask: &mut MaskBuffer, center: [f32; 2], rx: f32, ry: f32) {
+        let w = mask.width as usize;
+        let h = mask.height as usize;
+        let wf = mask.width as f32;
+        let hf = mask.height as f32;
+        let x0 = (((center[0] - rx) * wf).floor() as isize).clamp(0, w as isize) as usize;
+        let x1 = (((center[0] + rx) * wf).ceil() as isize).clamp(0, w as isize) as usize;
+        let y0 = (((center[1] - ry) * hf).floor() as isize).clamp(0, h as isize) as usize;
+        let y1 = (((center[1] + ry) * hf).ceil() as isize).clamp(0, h as isize) as usize;
+        for y in y0..y1 {
+            let dy = ((y as f32 + 0.5) / hf - center[1]) / ry.max(1e-4);
+            for x in x0..x1 {
+                let dx = ((x as f32 + 0.5) / wf - center[0]) / rx.max(1e-4);
+                if dx * dx + dy * dy <= 1.0 {
+                    mask.data[y * w + x] = 0.0;
+                }
+            }
+        }
+    }
+
+    fn face_bbox_from_body_pose(body: &BodyPose) -> Option<NormalizedRect> {
+        use luminars_core::coco_kp;
+        let nose = body.kp(coco_kp::NOSE, 0.35)?;
+        let mut pts = vec![nose];
+        for idx in [
+            coco_kp::LEFT_EYE,
+            coco_kp::RIGHT_EYE,
+            coco_kp::LEFT_EAR,
+            coco_kp::RIGHT_EAR,
+        ] {
+            if let Some(p) = body.kp(idx, 0.35) {
+                pts.push(p);
+            }
+        }
+        if pts.len() < 3 {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for [x, y] in &pts {
+            min_x = min_x.min(*x);
+            max_x = max_x.max(*x);
+            min_y = min_y.min(*y);
+            max_y = max_y.max(*y);
+        }
+        let span_x = (max_x - min_x).max(0.03);
+        let side = (span_x * 1.35).max((max_y - min_y) * 2.2);
+        let cx = (min_x + max_x) * 0.5;
+        let cy = nose[1] + side * 0.04;
+        let x0 = (cx - side * 0.5).clamp(0.0, 1.0);
+        let y0 = (cy - side * 0.55).clamp(0.0, 1.0);
+        let x1 = (cx + side * 0.5).clamp(0.0, 1.0);
+        let y1 = (cy + side * 0.55).clamp(0.0, 1.0);
+        Some(NormalizedRect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.02),
+            height: (y1 - y0).max(0.02),
+        })
     }
 
     fn expanded_face_roi_px(
