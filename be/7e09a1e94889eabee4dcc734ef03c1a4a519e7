@@ -1,0 +1,30 @@
+crates/luminars-cli/src/mcp.rs
+  h_8f297825d1fe21 16-17,111-121,124-140,313,317-330,334-354,372-400
+crates/luminars-core/src/lib.rs
+  h_8f297825d1fe21 22-25
+crates/luminars-core/src/recipe.rs
+  h_8f297825d1fe21 38-40,60,224-241,569-661,1038-1041,1152-1169
+crates/luminars-render/src/cpu.rs
+  h_8f297825d1fe21 22,412-484
+crates/luminars-render/src/lib.rs
+  h_8f297825d1fe21 6,15
+crates/luminars-render/src/light_field.rs
+  h_8f297825d1fe21 1-325
+crates/luminars-service/src/engine.rs
+  h_8f297825d1fe21 137-140,370-378
+crates/luminars-service/src/history.rs
+  h_8f297825d1fe21 217-219
+crates/luminars-service/tests/end_to_end.rs
+  h_8f297825d1fe21 143,176,197,206-224
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.1",
+  "base_commit_sha": "be7e09a1e94889eabee4dcc734ef03c1a4a519e7",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
