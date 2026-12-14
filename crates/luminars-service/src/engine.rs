@@ -1,0 +1,331 @@
+//! High-level stateful [`LuminarsEngine`] orchestrating decode, vision, cache, and render.
+
+use crate::cache::{AssetCache, CachedAsset, FileFingerprint};
+use luminars_core::{
+    ImageDecoder, ImageEncoder, ImageInspection, Lut3D, OutputFormat, Recipe, Result,
+    StandardImageIo,
+};
+use luminars_render::{
+    RenderBackend, RenderInput, RenderOptions, compose_before_after, create_best_backend,
+};
+use luminars_vision::{HeuristicVisionProvider, VisionProvider, build_inspection_report};
+use rayon::prelude::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+const VISION_PROXY_LONG_EDGE: u32 = 512;
+const DEFAULT_PREVIEW_LONG_EDGE: u32 = 1200;
+
+/// Request payload for `apply_recipe`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ApplyRequest {
+    pub input_path: PathBuf,
+    pub output_path: PathBuf,
+    pub recipe: Recipe,
+    /// Render against the cached proxy image (~1200px) for millisecond-scale AI iteration.
+    #[serde(default = "default_true")]
+    pub preview_mode: bool,
+    /// Optional custom max edge for preview mode (defaults to 1200px).
+    #[serde(default = "default_preview_edge")]
+    pub preview_max_edge: u32,
+    /// When true, outputs a side-by-side `Before | After` strip for VLM self-inspection.
+    #[serde(default)]
+    pub side_by_side_compare: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_preview_edge() -> u32 {
+    DEFAULT_PREVIEW_LONG_EDGE
+}
+
+/// Structured result returned after `apply_recipe`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ApplyResponse {
+    pub output_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub preview_mode: bool,
+    pub side_by_side_compare: bool,
+    pub render_backend: String,
+    pub vision_backend: String,
+    pub cache_hit: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Request payload for `batch_export`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BatchExportRequest {
+    pub recipe: Recipe,
+    pub input_paths: Vec<PathBuf>,
+    pub output_dir: PathBuf,
+    /// Filename suffix appended before the extension (default: `_retouched`).
+    #[serde(default = "default_suffix")]
+    pub filename_suffix: String,
+    /// Optional output extension override (e.g. `"jpg"`, `"png"`, `"tif"`). Keeps source ext if omitted.
+    #[serde(default)]
+    pub format_override: Option<String>,
+}
+
+fn default_suffix() -> String {
+    "_retouched".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BatchItemResult {
+    pub input_path: String,
+    pub output_path: Option<String>,
+    pub success: bool,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BatchExportResponse {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub render_backend: String,
+    pub total_elapsed_ms: u64,
+    pub results: Vec<BatchItemResult>,
+}
+
+/// Core stateful service object shared across CLI invocations, MCP server sessions, and daemons.
+pub struct LuminarsEngine {
+    decoder: Arc<dyn ImageDecoder>,
+    encoder: Arc<dyn ImageEncoder>,
+    vision: Arc<dyn VisionProvider>,
+    backend: Arc<dyn RenderBackend>,
+    assets: AssetCache,
+    luts: RwLock<HashMap<PathBuf, Arc<Lut3D>>>,
+}
+
+impl LuminarsEngine {
+    /// Construct an engine with the default raster I/O, heuristic vision provider,
+    /// and best available render backend (`wgpu` if enabled & available, else Rayon CPU).
+    pub fn with_defaults() -> Self {
+        let io = Arc::new(StandardImageIo);
+        Self {
+            decoder: io.clone(),
+            encoder: io,
+            vision: Arc::new(HeuristicVisionProvider),
+            backend: create_best_backend(),
+            assets: AssetCache::new(16),
+            luts: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Construct an engine with custom pluggable providers (e.g., LibRaw decoder, ONNX BiSeNet/FaceMesh).
+    pub fn with_components(
+        decoder: Arc<dyn ImageDecoder>,
+        encoder: Arc<dyn ImageEncoder>,
+        vision: Arc<dyn VisionProvider>,
+        backend: Arc<dyn RenderBackend>,
+        cache_capacity: usize,
+    ) -> Self {
+        Self {
+            decoder,
+            encoder,
+            vision,
+            backend,
+            assets: AssetCache::new(cache_capacity),
+            luts: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn render_backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    pub fn vision_backend_name(&self) -> &'static str {
+        self.vision.name()
+    }
+
+    /// Load or fetch cached proxy + semantic vision analysis for `path`.
+    fn get_or_analyze_asset(&self, path: &Path, preview_max_edge: u32) -> Result<(Arc<CachedAsset>, bool)> {
+        let fp = FileFingerprint::from_path(path)?;
+        if let Some(hit) = self.assets.get(&fp)
+            && hit.preview_image.long_edge() <= preview_max_edge.max(DEFAULT_PREVIEW_LONG_EDGE)
+        {
+            return Ok((hit, true));
+        }
+
+        let full = self.decoder.decode_path(path)?;
+        let preview = Arc::new(full.downscale_to_max_edge(preview_max_edge.max(256))?);
+        let vision_proxy = preview.downscale_to_max_edge(VISION_PROXY_LONG_EDGE)?;
+        let analysis = Arc::new(self.vision.analyze_proxy(&vision_proxy)?);
+        let inspection = build_inspection_report(
+            &path.display().to_string(),
+            full.width,
+            full.height,
+            &vision_proxy,
+            &analysis,
+        );
+
+        let asset = Arc::new(CachedAsset {
+            full_width: full.width,
+            full_height: full.height,
+            preview_image: preview,
+            analysis,
+            inspection,
+        });
+        self.assets.insert(fp, asset.clone());
+        Ok((asset, false))
+    }
+
+    fn load_lut_cached(&self, path: &Path) -> Result<Arc<Lut3D>> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(existing) = self.luts.read().expect("lut cache poisoned").get(&canonical) {
+            return Ok(existing.clone());
+        }
+        let parsed = Arc::new(Lut3D::from_cube_file(&canonical)?);
+        self.luts
+            .write()
+            .expect("lut cache poisoned")
+            .insert(canonical, parsed.clone());
+        Ok(parsed)
+    }
+
+    /// Tool 1: Quantitative diagnostic inspection (`inspect_image`).
+    pub fn inspect_image(&self, path: &Path) -> Result<ImageInspection> {
+        let (asset, _hit) = self.get_or_analyze_asset(path, DEFAULT_PREVIEW_LONG_EDGE)?;
+        Ok(asset.inspection.clone())
+    }
+
+    /// Tool 2: Render a declarative [`Recipe`] in fast preview mode or full-resolution export mode.
+    pub fn apply_recipe(&self, req: &ApplyRequest) -> Result<ApplyResponse> {
+        let started = Instant::now();
+        req.recipe.validate()?;
+
+        let lut = match &req.recipe.color.lut_path {
+            Some(p) => Some(self.load_lut_cached(p)?),
+            None => None,
+        };
+
+        let (asset, cache_hit) = self.get_or_analyze_asset(&req.input_path, req.preview_max_edge)?;
+
+        let source_img = if req.preview_mode {
+            if asset.preview_image.long_edge() > req.preview_max_edge {
+                Arc::new(asset.preview_image.downscale_to_max_edge(req.preview_max_edge)?)
+            } else {
+                asset.preview_image.clone()
+            }
+        } else {
+            Arc::new(self.decoder.decode_path(&req.input_path)?)
+        };
+
+        let rendered = self.backend.render(&RenderInput {
+            image: &source_img,
+            recipe: &req.recipe,
+            analysis: Some(&asset.analysis),
+            lut: lut.as_deref(),
+            options: RenderOptions::default(),
+        })?;
+
+        let final_img = if req.side_by_side_compare {
+            compose_before_after(&source_img, &rendered)?
+        } else {
+            rendered
+        };
+
+        let fmt = OutputFormat::from_path(
+            &req.output_path,
+            req.recipe.output.jpeg_quality,
+            req.recipe.output.bit_depth_16 && !req.preview_mode,
+        );
+        self.encoder.encode_path(&final_img, &req.output_path, fmt)?;
+
+        Ok(ApplyResponse {
+            output_path: req.output_path.display().to_string(),
+            width: final_img.width,
+            height: final_img.height,
+            preview_mode: req.preview_mode,
+            side_by_side_compare: req.side_by_side_compare,
+            render_backend: self.backend.name().to_string(),
+            vision_backend: asset.analysis.backend_name.clone(),
+            cache_hit,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Tool 3: Parallel full-resolution batch export across a shoot using one validated recipe.
+    ///
+    /// Each image runs its own proxy semantic segmentation/face analysis so masks and liquify
+    /// automatically adapt to different poses and compositions across the batch.
+    pub fn batch_export(&self, req: &BatchExportRequest) -> Result<BatchExportResponse> {
+        let started = Instant::now();
+        req.recipe.validate()?;
+
+        std::fs::create_dir_all(&req.output_dir).map_err(|source| {
+            luminars_core::LuminarsError::Io {
+                path: Some(req.output_dir.clone()),
+                source,
+            }
+        })?;
+
+        let results: Vec<BatchItemResult> = req
+            .input_paths
+            .par_iter()
+            .map(|input_path| {
+                let item_start = Instant::now();
+                let stem = input_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image");
+                let ext = req
+                    .format_override
+                    .as_deref()
+                    .or_else(|| input_path.extension().and_then(|s| s.to_str()))
+                    .unwrap_or("jpg");
+                let out_path = req
+                    .output_dir
+                    .join(format!("{stem}{}.{ext}", req.filename_suffix));
+
+                let apply_req = ApplyRequest {
+                    input_path: input_path.clone(),
+                    output_path: out_path.clone(),
+                    recipe: req.recipe.clone(),
+                    preview_mode: false,
+                    preview_max_edge: DEFAULT_PREVIEW_LONG_EDGE,
+                    side_by_side_compare: false,
+                };
+
+                match self.apply_recipe(&apply_req) {
+                    Ok(_) => BatchItemResult {
+                        input_path: input_path.display().to_string(),
+                        output_path: Some(out_path.display().to_string()),
+                        success: true,
+                        elapsed_ms: item_start.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                    Err(err) => BatchItemResult {
+                        input_path: input_path.display().to_string(),
+                        output_path: None,
+                        success: false,
+                        elapsed_ms: item_start.elapsed().as_millis() as u64,
+                        error: Some(err.to_string()),
+                    },
+                }
+            })
+            .collect();
+
+        let succeeded = results.iter().filter(|r| r.success).count();
+        let failed = results.len() - succeeded;
+
+        Ok(BatchExportResponse {
+            total: results.len(),
+            succeeded,
+            failed,
+            render_backend: self.backend.name().to_string(),
+            total_elapsed_ms: started.elapsed().as_millis() as u64,
+            results,
+        })
+    }
+}

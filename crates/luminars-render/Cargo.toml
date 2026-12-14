@@ -1,0 +1,20 @@
+[package]
+name = "luminars-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tiled 16/32-bit linear rendering pipeline with Rayon CPU reference and wgpu Compute Shader backend"
+
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
+
+[dependencies]
+luminars-core.workspace = true
+luminars-vision.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+
+bytemuck = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }

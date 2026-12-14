@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "note": "Clean commercial portrait baseline: +0.5 EV lift, slight warm-yellow correction, pore-preserving frequency separation",
+  "color": {
+    "exposure": 0.5,
+    "temp_offset": -180.0,
+    "tint": 0.04,
+    "contrast": 0.08,
+    "highlights": -0.15,
+    "shadows": 0.18,
+    "vibrance": 0.12,
+    "saturation": 0.0,
+    "skin_tone": {
+      "hue_shift": -3.0,
+      "saturation": -0.05,
+      "luminance": 0.12
+    },
+    "lut_strength": 1.0
+  },
+  "retouch": {
+    "auto_blemish_removal": {
+      "enabled": true,
+      "threshold": 0.45,
+      "strength": 0.75
+    },
+    "frequency_separation": {
+      "skin_evenness": 0.5,
+      "texture_preserve": 0.85,
+      "radius_ratio": 0.012
+    },
+    "eye_brighten": 0.25,
+    "teeth_whiten": 0.15
+  },
+  "liquify": {
+    "jawline_slim": 0.0,
+    "cheekbone_reduce": 0.0,
+    "eye_enlarge": 0.0,
+    "nose_slim": 0.0
+  },
+  "output": {
+    "jpeg_quality": 94,
+    "bit_depth_16": false
+  }
+}

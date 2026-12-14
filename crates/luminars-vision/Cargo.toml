@@ -1,0 +1,10 @@
+[package]
+name = "luminars-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Proxy-resolution CV analysis, edge-aware Guided Filter mask upsampling, and ONNX provider hooks"
+
+[dependencies]
+luminars-core.workspace = true
+serde.workspace = true

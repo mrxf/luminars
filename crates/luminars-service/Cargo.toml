@@ -1,0 +1,20 @@
+[package]
+name = "luminars-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateful AI retouching service layer with asset/mask caching and parallel batch export"
+
+[features]
+default = []
+gpu = ["luminars-render/gpu"]
+
+[dependencies]
+luminars-core.workspace = true
+luminars-render.workspace = true
+luminars-vision.workspace = true
+rayon.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
