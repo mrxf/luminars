@@ -1,0 +1,38 @@
+crates/luminars-cli/src/mcp.rs
+  h_8f297825d1fe21 7-9,162-193,239-276
+crates/luminars-core/src/inspection.rs
+  h_8f297825d1fe21 38-55
+crates/luminars-core/src/lib.rs
+  h_8f297825d1fe21 11-14,20-22
+crates/luminars-core/src/recipe.rs
+  h_8f297825d1fe21 32-34,52,180,183-208,598-762,918-950
+crates/luminars-render/src/cpu.rs
+  h_8f297825d1fe21 28-31,100-116,125,190-191,224-226,229-330,849-858,872-874,928-937,1008-1010,1012,1014,1029,1032,1034,1051,1072,1528-1631
+crates/luminars-service/src/cache.rs
+  h_8f297825d1fe21 9,43,50
+crates/luminars-service/src/engine.rs
+  h_8f297825d1fe21 4,7,13-14,104-196,205,228,248,279-280,294,320-474
+crates/luminars-service/src/history.rs
+  h_8f297825d1fe21 1-244
+crates/luminars-service/src/lib.rs
+  h_8f297825d1fe21 3,8-9,11
+crates/luminars-service/tests/end_to_end.rs
+  h_8f297825d1fe21 1-8,106-228
+crates/luminars-vision/src/lib.rs
+  h_8f297825d1fe21 6,25-28
+crates/luminars-vision/src/portrait.rs
+  h_8f297825d1fe21 1-607
+docs/rea-pixcake-portrait/08-dsh-followup-brief.md
+  h_8f297825d1fe21 1-71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.1",
+  "base_commit_sha": "c9080ceed66b643785e2ba3d11d3d71e8d3cc997",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
