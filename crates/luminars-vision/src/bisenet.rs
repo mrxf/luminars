@@ -2,7 +2,7 @@
 //!
 //! Converts linear-light proxy images into ImageNet-normalized NCHW/NHWC tensors and
 //! decodes 19-class logits via numerically-stable Softmax into soft commercial masks
-//! (`skin_mask`, `eye_mask`, `teeth_mask`) plus a tight face bounding box for 2-stage
+//! (`skin_mask`, `hair_mask`, `eye_mask`, `teeth_mask`) plus a tight face bounding box for 2-stage
 //! FaceMesh ROI cropping.
 
 use crate::mask_ops::guided_filter;
@@ -51,14 +51,14 @@ pub enum TensorLayout {
 pub struct BiSeNetMasks {
     /// Skin probability `[0, 1]` (skin + nose + neck + attenuated ears; excludes eyes/brows/lips/hair).
     pub skin_mask: MaskBuffer,
+    /// Soft class 17 probability. Binary skin-only models cannot supply hair.
+    pub hair_mask: Option<MaskBuffer>,
     /// Combined left/right eye sclera/iris mask `[0, 1]`.
     pub eye_mask: MaskBuffer,
     /// Inner mouth / teeth region mask `[0, 1]`.
     pub teeth_mask: MaskBuffer,
     /// Upper + lower lip mask `[0, 1]`.
     pub lip_mask: MaskBuffer,
-    /// Hair mask `[0, 1]`.
-    pub hair_mask: MaskBuffer,
     /// Tight normalized face bounding box derived from facial classes (for FaceMesh ROI crop).
     pub face_bbox: Option<NormalizedRect>,
 }
@@ -118,18 +118,18 @@ pub fn postprocess_bisenet(
     proxy: &LinearImage,
 ) -> Result<BiSeNetMasks> {
     let hw = (out_w as usize) * (out_h as usize);
-    if num_classes < 2 || logits.len() < num_classes * hw {
+    if hw == 0 || (num_classes != 2 && num_classes < BISENET_NUM_CLASSES) || logits.len() < num_classes * hw {
         return Err(LuminarsError::Vision(format!(
             "unexpected BiSeNet logits shape: classes={num_classes}, out={out_w}x{out_h}, len={}",
             logits.len()
         )));
     }
 
+    let mut hair_raw = vec![0.0f32; hw];
     let mut skin_raw = vec![0.0f32; hw];
     let mut eye_raw = vec![0.0f32; hw];
     let mut teeth_raw = vec![0.0f32; hw];
     let mut lip_raw = vec![0.0f32; hw];
-    let mut hair_raw = vec![0.0f32; hw];
 
     // Face bounding box accumulator in model output pixel coordinates
     let mut min_x = out_w;
@@ -167,6 +167,7 @@ pub fn postprocess_bisenet(
             }
 
             if num_classes >= BISENET_NUM_CLASSES {
+                hair_raw[idx] = probs[CelebAClass::Hair as usize];
                 let p_skin = probs[CelebAClass::Skin as usize];
                 let p_nose = probs[CelebAClass::Nose as usize];
                 let p_neck = probs[CelebAClass::Neck as usize];
@@ -179,14 +180,15 @@ pub fn postprocess_bisenet(
                 let p_lips = probs[CelebAClass::UpperLip as usize]
                     + probs[CelebAClass::LowerLip as usize];
                 let p_mouth = probs[CelebAClass::MouthInterior as usize];
-                let p_hair = probs[CelebAClass::Hair as usize];
 
                 // Commercial skin mask: face skin + nose + neck + gently attenuated ears
-                skin_raw[idx] = (p_skin + p_nose + p_neck + 0.5 * p_ears).clamp(0.0, 1.0);
+                let features = p_eyes + p_brows + p_lips + p_mouth
+                    + probs[CelebAClass::EyeGlasses as usize];
+                let keep = (1.0 - 2.0 * features).clamp(0.0, 1.0);
+                skin_raw[idx] = (p_skin + p_nose + p_neck + 0.5 * p_ears).clamp(0.0, 1.0) * keep;
                 eye_raw[idx] = p_eyes.clamp(0.0, 1.0);
                 teeth_raw[idx] = p_mouth.clamp(0.0, 1.0);
                 lip_raw[idx] = p_lips.clamp(0.0, 1.0);
-                hair_raw[idx] = p_hair.clamp(0.0, 1.0);
 
                 // Core face region (excludes neck/hair/cloth) for accurate FaceMesh ROI crop
                 let core_face = p_skin + p_nose + p_eyes + p_brows + p_lips + p_mouth;
@@ -248,29 +250,41 @@ pub fn postprocess_bisenet(
         data: lip_raw,
     }
     .resize_bilinear(proxy.width, proxy.height)?;
-    let hair_buf = MaskBuffer {
-        width: out_w,
-        height: out_h,
-        data: hair_raw,
-    }
-    .resize_bilinear(proxy.width, proxy.height)?;
 
     // Edge-snap semantic masks against proxy luminance via O(N) Guided Filter
     let guidance = proxy.to_luma_mask();
     let radius = ((proxy.short_edge() as f32 * 0.012).round() as usize).clamp(2, 12);
     let fine_radius = ((proxy.short_edge() as f32 * 0.006).round() as usize).clamp(1, 6);
-    let skin_mask = guided_filter(&guidance, &skin_buf, radius, 1.5e-3)?;
+    let mut skin_mask = guided_filter(&guidance, &skin_buf, radius, 1.5e-3)?;
+    // Keep high-confidence exclusions even if adjacent skin has the same luma.
+    for (sw, raw) in skin_mask.data.iter_mut().zip(&skin_buf.data) {
+        *sw = sw.min(*raw);
+    }
     let eye_mask = guided_filter(&guidance, &eye_buf, fine_radius, 1e-3)?;
     let teeth_mask = guided_filter(&guidance, &teeth_buf, fine_radius, 1e-3)?;
     let lip_mask = guided_filter(&guidance, &lip_buf, fine_radius, 1e-3)?;
-    let hair_mask = guided_filter(&guidance, &hair_buf, radius, 1.5e-3)?;
+
+    // A single confident pixel should not enable a whole-frame dye operation.
+    let support = hair_raw.iter().filter(|&&p| p >= 0.65).count();
+    let hair_mask = if support >= (hw / 2000).max(1) {
+        Some(
+            MaskBuffer {
+                width: out_w,
+                height: out_h,
+                data: hair_raw,
+            }
+            .resize_bilinear(proxy.width, proxy.height)?,
+        )
+    } else {
+        None
+    };
 
     Ok(BiSeNetMasks {
+        hair_mask,
         skin_mask,
         eye_mask,
         teeth_mask,
         lip_mask,
-        hair_mask,
         face_bbox,
     })
 }
@@ -278,6 +292,52 @@ pub fn postprocess_bisenet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_17_is_hair_and_binary_skin_is_not_hair() {
+        let proxy = LinearImage::new(16, 16).unwrap();
+        for layout in [TensorLayout::Nchw, TensorLayout::Nhwc] {
+            let mut logits = vec![-9.0; 19 * 256];
+            for i in 0..256 {
+                let class = if i < 128 { 17 } else { 18 };
+                logits[match layout {
+                    TensorLayout::Nchw => class * 256 + i,
+                    TensorLayout::Nhwc => i * 19 + class,
+                }] = 9.0;
+            }
+            let m = postprocess_bisenet(&logits, 19, 16, 16, layout, &proxy).unwrap();
+            let hair = m.hair_mask.unwrap();
+            assert!(hair.data[127] > 0.99 && hair.data[128] < 1e-5);
+            assert!(postprocess_bisenet(&[0.; 512], 2, 16, 16, layout, &proxy)
+                .unwrap().hair_mask.is_none());
+        }
+    }
+
+    #[test]
+    fn semantic_exclusions_survive_equal_luminance_in_both_layouts() {
+        let proxy = LinearImage::new(16, 16).unwrap();
+        let classes = [
+            CelebAClass::LeftEye, CelebAClass::RightBrow, CelebAClass::UpperLip,
+            CelebAClass::LowerLip, CelebAClass::MouthInterior, CelebAClass::EyeGlasses,
+        ];
+        for layout in [TensorLayout::Nchw, TensorLayout::Nhwc] {
+            let mut logits = vec![-9.0; 256 * BISENET_NUM_CLASSES];
+            for i in 0usize..256 {
+                let class = match i.checked_sub(132).and_then(|j| classes.get(j)) {
+                    Some(c) => *c as usize,
+                    None => CelebAClass::Skin as usize,
+                };
+                let index = match layout {
+                    TensorLayout::Nchw => class * 256 + i,
+                    TensorLayout::Nhwc => i * BISENET_NUM_CLASSES + class,
+                };
+                logits[index] = 9.0;
+            }
+            let m = postprocess_bisenet(&logits, BISENET_NUM_CLASSES, 16, 16, layout, &proxy).unwrap();
+            assert!(m.skin_mask.data[0] > 0.99);
+            assert!(m.skin_mask.data[132..138].iter().all(|sw| *sw < 1e-5));
+        }
+    }
 
     #[test]
     fn bisenet_softmax_separates_skin_eyes_and_teeth() {

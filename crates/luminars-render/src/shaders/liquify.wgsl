@@ -6,7 +6,7 @@ struct LiquifyUniforms {
     width: u32,
     height: u32,
     face_count: u32,
-    _pad0: u32,
+    background_protect: f32,
 
     jawline_slim: f32,
     cheekbone_reduce: f32,
@@ -15,7 +15,7 @@ struct LiquifyUniforms {
 };
 
 struct GpuFaceAnchors {
-    size_xy: vec4<f32>,      // (fw, fh, 0, 0)
+    size_xy: vec4<f32>,      // (fw, fh, cx, cy)
     jaw_lr: vec4<f32>,       // (jaw_left.x, jaw_left.y, jaw_right.x, jaw_right.y)
     cheek_lr: vec4<f32>,     // (cheek_left.x, cheek_left.y, cheek_right.x, cheek_right.y)
     eye_lr: vec4<f32>,       // (eye_left.x, eye_left.y, eye_right.x, eye_right.y)
@@ -89,17 +89,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let face = faces[fi];
         let fw = face.size_xy.x;
         let fh = face.size_xy.y;
+        let cx = face.size_xy.z;
+        let cy = face.size_xy.w;
+
+        let ex = (u - cx) / (fw * 0.78);
+        let ey = (v - cy) / (fh * 0.82);
+        let env_r = sqrt(ex * ex + ey * ey);
+        var bg_gate: f32 = 1.0;
+        if (params.background_protect > 1e-4) {
+            bg_gate = 1.0 - params.background_protect * smoothstep(0.78, 1.12, env_r);
+        }
+        if (bg_gate <= 1e-4) {
+            continue;
+        }
+
+        var f_du: f32 = 0.0;
+        var f_dv: f32 = 0.0;
 
         if (abs(params.jawline_slim) > 1e-4) {
             let rad_x = fw * 0.32;
             let rad_y = fh * 0.26;
             let dlx = (u - face.jaw_lr.x) / rad_x;
             let dly = (v - face.jaw_lr.y) / rad_y;
-            du = du - params.jawline_slim * fw * 0.055 * exp(-0.5 * (dlx * dlx + dly * dly));
+            f_du = f_du - params.jawline_slim * fw * 0.055 * exp(-0.5 * (dlx * dlx + dly * dly));
 
             let drx = (u - face.jaw_lr.z) / rad_x;
             let dry = (v - face.jaw_lr.w) / rad_y;
-            du = du + params.jawline_slim * fw * 0.055 * exp(-0.5 * (drx * drx + dry * dry));
+            f_du = f_du + params.jawline_slim * fw * 0.055 * exp(-0.5 * (drx * drx + dry * dry));
         }
 
         if (abs(params.cheekbone_reduce) > 1e-4) {
@@ -107,11 +123,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let rad_y = fh * 0.22;
             let dlx = (u - face.cheek_lr.x) / rad_x;
             let dly = (v - face.cheek_lr.y) / rad_y;
-            du = du - params.cheekbone_reduce * fw * 0.045 * exp(-0.5 * (dlx * dlx + dly * dly));
+            f_du = f_du - params.cheekbone_reduce * fw * 0.045 * exp(-0.5 * (dlx * dlx + dly * dly));
 
             let drx = (u - face.cheek_lr.z) / rad_x;
             let dry = (v - face.cheek_lr.w) / rad_y;
-            du = du + params.cheekbone_reduce * fw * 0.045 * exp(-0.5 * (drx * drx + dry * dry));
+            f_du = f_du + params.cheekbone_reduce * fw * 0.045 * exp(-0.5 * (drx * drx + dry * dry));
         }
 
         if (abs(params.eye_enlarge) > 1e-4) {
@@ -123,8 +139,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let r2_l = (elx * elx + ely * ely) * inv_r2;
             if (r2_l < 3.0) {
                 let s = params.eye_enlarge * 0.14 * exp(-0.5 * r2_l);
-                du = du - elx * s;
-                dv = dv - ely * s;
+                f_du = f_du - elx * s;
+                f_dv = f_dv - ely * s;
             }
 
             let erx = u - face.eye_lr.z;
@@ -132,8 +148,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let r2_r = (erx * erx + ery * ery) * inv_r2;
             if (r2_r < 3.0) {
                 let s = params.eye_enlarge * 0.14 * exp(-0.5 * r2_r);
-                du = du - erx * s;
-                dv = dv - ery * s;
+                f_du = f_du - erx * s;
+                f_dv = f_dv - ery * s;
             }
         }
 
@@ -142,12 +158,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let rad_y = fh * 0.12;
             let dlx = (u - face.nose_lr.x) / rad_x;
             let dly = (v - face.nose_lr.y) / rad_y;
-            du = du - params.nose_slim * fw * 0.032 * exp(-0.5 * (dlx * dlx + dly * dly));
+            f_du = f_du - params.nose_slim * fw * 0.032 * exp(-0.5 * (dlx * dlx + dly * dly));
 
             let drx = (u - face.nose_lr.z) / rad_x;
             let dry = (v - face.nose_lr.w) / rad_y;
-            du = du + params.nose_slim * fw * 0.032 * exp(-0.5 * (drx * drx + dry * dry));
+            f_du = f_du + params.nose_slim * fw * 0.032 * exp(-0.5 * (drx * drx + dry * dry));
         }
+
+        du = du + f_du * bg_gate;
+        dv = dv + f_dv * bg_gate;
     }
 
     let src_x = (u + du) * w - 0.5;

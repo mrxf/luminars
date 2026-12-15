@@ -10,6 +10,7 @@ default = []
 raw = ["dep:rawler"]
 
 [dependencies]
+flate2.workspace = true
 image.workspace = true
 rawler = { workspace = true, optional = true }
 schemars.workspace = true

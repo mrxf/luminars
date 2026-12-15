@@ -12,14 +12,14 @@ pub struct VisionAnalysis {
     pub backend_name: String,
     /// Soft skin probability mask `[0.0, 1.0]` at proxy resolution.
     pub skin_mask: MaskBuffer,
+    /// Hair matte. May be at render resolution after optional neural refinement.
+    pub hair_mask: Option<MaskBuffer>,
     /// Optional eye/sclera mask `[0.0, 1.0]` at proxy resolution.
     pub eye_mask: Option<MaskBuffer>,
     /// Optional teeth mask `[0.0, 1.0]` at proxy resolution.
     pub teeth_mask: Option<MaskBuffer>,
     /// Optional upper/lower lip mask `[0.0, 1.0]` at proxy resolution.
     pub lip_mask: Option<MaskBuffer>,
-    /// Optional hair mask `[0.0, 1.0]` at proxy resolution.
-    pub hair_mask: Option<MaskBuffer>,
     /// Isolated blemish probability map `[0.0, 1.0]` at proxy resolution.
     pub blemish_mask: Option<MaskBuffer>,
     pub blemish_count: usize,
@@ -36,4 +36,13 @@ pub trait VisionProvider: Send + Sync {
 
     /// Analyze a proxy-resolution linear image (recommended long edge: 512px).
     fn analyze_proxy(&self, proxy: &LinearImage) -> Result<VisionAnalysis>;
+
+    /// Called only for hair edits. None keeps the cached semantic analysis.
+    fn refine_hair(
+        &self,
+        _image: &LinearImage,
+        _analysis: &VisionAnalysis,
+    ) -> Result<Option<VisionAnalysis>> {
+        Ok(None)
+    }
 }

@@ -5,7 +5,8 @@
 
 use luminars_core::Recipe;
 use luminars_service::{
-    ApplyRequest, BatchExportRequest, LuminarsEngine, PortraitEditRequest, RollbackRequest,
+    ApplyRequest, BatchExportRequest, ImportXmpRequest, LuminarsEngine, MatchColorRequest,
+    PortraitEditRequest, RollbackRequest,
 };
 use schemars::schema_for;
 use serde::{Deserialize, Serialize};
@@ -149,13 +150,23 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "inspect_image",
-            "description": "Analyze a portrait or photo in linear/Lab color space. Returns dimensions, highlight/shadow clipping ratios, global & skin-region CIE Lab telemetry, blemish candidate counts, and actionable retouching hints. Also warms the engine's proxy & semantic mask cache.",
+            "description": "Analyze a portrait or photo in linear/Lab color space. Returns dimensions, highlight/shadow clipping ratios, global & skin-region CIE Lab telemetry, hair_coverage_ratio, blemish candidate counts, and actionable retouching hints. Also warms the engine's proxy & semantic mask cache.",
             "inputSchema": serde_json::to_value(schema_for!(InspectArgs)).unwrap()
         },
         {
             "name": "apply_recipe",
-            "description": "Render a declarative Luminars Recipe JSON onto an image. Use preview_mode=true and side_by_side_compare=true for millisecond-scale iterative visual verification before setting preview_mode=false for full-resolution export.",
+            "description": "Render a declarative Luminars Recipe JSON onto an image. Use preview_mode=true and side_by_side_compare=true for aligned visual review. For hair edits, check hair_coverage_ratio first and review the hairline. Check portrait_quality warnings, dark-feature lift and local contrast before export. No metrics means insufficient evidence, not a pass.",
             "inputSchema": serde_json::to_value(schema_for!(ApplyRequest)).unwrap()
+        },
+        {
+            "name": "match_color",
+            "description": "Transfer the color palette, tone curve, and visual mood from a reference photograph onto a source photograph ('大师追色'). Uses ONNX Neural AdaLUT / Style-Transfer distillation when available (or OkLab 3D Sliced Wasserstein Optimal Transport with Dual-Domain Portrait Matching), bakes an Adobe .cube 3D LUT with portrait skin-hue protection, returns an editable Recipe JSON + reference style summary, and optionally renders a preview or Before|After comparison.",
+            "inputSchema": serde_json::to_value(schema_for!(MatchColorRequest)).unwrap()
+        },
+        {
+            "name": "import_xmp",
+            "description": "Import an Adobe Lightroom / Camera Raw `.xmp` Preset (Basic tone, 8-band HSL, RGB/channel curves, 3-way color grading, camera primary calibration, grain) and/or Creative Profile (decoding embedded 16-bit `crs:RGBTable` 3D LUTs into standard sRGB `.cube`). Automatically links sibling companion profiles by UUID, optionally exports `.cube` + `Recipe` JSON, and can immediately render a preview.",
+            "inputSchema": serde_json::to_value(schema_for!(ImportXmpRequest)).unwrap()
         },
         {
             "name": "batch_export",
@@ -174,7 +185,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_models",
-            "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local BiSeNet/FaceMesh model availability & SHA256 status.",
+            "description": "Inspect ONNX Runtime feature availability, configured hardware Execution Provider, active vision backend, and local SegFormer-B2/ViTMatte-B/BiSeNet/FaceMesh/BlazeFace/YOLOv8-Pose/AdaLUT model availability & SHA256 status.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
@@ -237,6 +248,22 @@ fn handle_tool_call(engine: &LuminarsEngine, id: Value, params: Value) -> JsonRp
             .and_then(|a| {
                 engine
                     .apply_recipe(&a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }),
+        "match_color" => serde_json::from_value::<MatchColorRequest>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .match_color(&a)
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }),
+        "import_xmp" => serde_json::from_value::<ImportXmpRequest>(args)
+            .map_err(|e| format!("Invalid arguments: {e}"))
+            .and_then(|a| {
+                engine
+                    .import_xmp(&a)
                     .map_err(|e| e.to_string())
                     .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
             }),

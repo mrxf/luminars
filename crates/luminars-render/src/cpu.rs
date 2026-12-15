@@ -1,12 +1,13 @@
 //! Production-quality Rayon CPU linear-light rendering pipeline.
 //!
 //! Executes the full Lightroom-grade + AI portrait retouching stack:
+//! - Source: protected skin mask and sparse local blemish healing.
 //! - Stage 1: Exposure, White Balance, Highlights/Shadows/Whites/Blacks, Dehaze, Soft Shoulder,
 //!   Perceptual Brightness, Contrast, Skin-Protected Vibrance & Saturation, 8-Band HSL Mixer,
 //!   Skin-Targeted HSL, 3-Way Color Grading, 256-entry Tone Curve LUT, and `.cube` 3D LUT.
 //! - Stage 1b: Denoise (edge-preserving luminance + opponent chroma), Clarity, Texture, and
 //!   edge-masked Unsharp Mask Sharpening.
-//! - Stage 2 & 2b: Edge-preserving Guided Filter Frequency Separation, blemish attenuation,
+//! - Stage 2 & 2b: Edge-preserving Guided Filter Frequency Separation,
 //!   semantic eye brightening, and teeth whitening.
 //! - Stage 3: FaceMesh anchor-driven inverse-warp liquify (Catmull-Rom bicubic).
 //! - Stage 4: Geometry & Framing (rotate 90, flip, straighten with auto-crop, normalized crop).
@@ -21,6 +22,7 @@ use crate::curve::{
 };
 use crate::light_field::LightField;
 use crate::makeup::{MakeupMasks, apply_makeup_2d};
+use crate::portrait::{ProtectedSkinMasks, heal_spots, protected_skin_masks};
 use crate::tiling::plan_tiles;
 use crate::warp::WarpField;
 use luminars_core::color::{
@@ -45,6 +47,7 @@ pub struct CpuBackend;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PatchRadii {
     pub fs_radius: usize,
+    pub heal_radius: usize,
     pub clarity_radius: usize,
     pub texture_radius: usize,
     pub sharpen_radius: usize,
@@ -58,6 +61,7 @@ impl PatchRadii {
     pub fn from_short_edge(short_edge: u32, recipe: &Recipe) -> Self {
         let se = short_edge as f32;
         Self {
+            heal_radius: ((se * 0.016).round() as usize).clamp(3, 64),
             fs_radius: ((se * recipe.retouch.frequency_separation.radius_ratio).round() as usize)
                 .clamp(2, 64),
             clarity_radius: ((se * 0.025).round() as usize).clamp(4, 48),
@@ -72,19 +76,28 @@ impl PatchRadii {
     }
 
     pub fn required_halo(&self, recipe: &Recipe) -> u32 {
-        let mut h = (self.mask_gf_radius * 2) as u32;
+        // Sequential filters accumulate support. Include donor samples,
+        // both guided passes (each has support 2r) and all enabled details.
+        let mut h = 2 * self.mask_gf_radius;
+        if recipe.retouch.auto_blemish_removal.enabled {
+            h += self.heal_radius;
+        }
         if recipe.retouch.frequency_separation.skin_evenness > 1e-4
-            || recipe.retouch.auto_blemish_removal.enabled
+            || recipe.retouch.frequency_separation.chroma_evenness > 1e-4
+            || !recipe.retouch.skin_finish.is_noop()
         {
-            h = h.max((self.fs_radius * 4 + self.mask_gf_radius * 2) as u32);
+            h += 2 * (self.fs_radius + (2 * self.fs_radius).min(64));
         }
-        if recipe.detail.clarity.abs() > 1e-4 {
-            h = h.max((self.clarity_radius * 2 + 8) as u32);
+        for (strength, radius) in [
+            (recipe.detail.clarity.abs(), self.clarity_radius),
+            (recipe.detail.texture.abs(), self.texture_radius),
+            (recipe.detail.sharpening.amount, self.sharpen_radius),
+            (recipe.detail.denoise.color, self.denoise_color_radius),
+            (recipe.detail.denoise.luminance, self.denoise_luma_radius),
+        ] {
+            if strength > 1e-4 { h += 2 * radius; }
         }
-        if recipe.detail.denoise.color > 1e-4 {
-            h = h.max((self.denoise_color_radius * 2 + 8) as u32);
-        }
-        h.max(24)
+        h.max(24) as u32
     }
 }
 
@@ -108,6 +121,8 @@ impl RenderBackend for CpuBackend {
             if !input.recipe.portrait.protect_features {
                 return a.skin_mask.clone();
             }
+            let sw = a.skin_mask.width;
+            let sh = a.skin_mask.height;
             let mut protect: Option<MaskBuffer> = None;
             for m in [
                 a.eye_mask.as_ref(),
@@ -118,9 +133,16 @@ impl RenderBackend for CpuBackend {
             .into_iter()
             .flatten()
             {
+                let aligned: std::borrow::Cow<'_, MaskBuffer> = if m.width == sw && m.height == sh {
+                    std::borrow::Cow::Borrowed(m)
+                } else if let Ok(resized) = m.resize_bilinear(sw, sh) {
+                    std::borrow::Cow::Owned(resized)
+                } else {
+                    continue;
+                };
                 protect = Some(match protect {
-                    Some(acc) => union_masks(&acc, m),
-                    None => m.clone(),
+                    Some(acc) => union_masks(&acc, &aligned),
+                    None => aligned.into_owned(),
                 });
             }
             match protect {
@@ -135,7 +157,10 @@ impl RenderBackend for CpuBackend {
         let need_lip_mask = !input.recipe.retouch.lip_retouch.is_noop() || need_teeth_mask;
 
         let mut frame = if needs_tiling {
-            let halo = radii.required_halo(input.recipe);
+            let mut halo = radii.required_halo(input.recipe);
+            if input.recipe.retouch.hair_active() {
+                halo += crate::hair::halo(img.short_edge()) as u32;
+            }
             let tiles = plan_tiles(img.width, img.height, input.options.max_tile_size, halo);
             let mut dst = LinearImage::new(img.width, img.height)?;
 
@@ -149,9 +174,7 @@ impl RenderBackend for CpuBackend {
                     tile.src_x,
                     tile.src_y,
                     None,
-                )?
-                .map(|m| refine_skin_mask(&m, &patch, radii.mask_gf_radius))
-                .transpose()?;
+                )?;
                 let blemish_patch = extract_upsampled_mask_for_tile(
                     input.analysis.and_then(|a| a.blemish_mask.as_ref()),
                     img.width,
@@ -209,8 +232,10 @@ impl RenderBackend for CpuBackend {
                     lip: lip_patch.as_ref(),
                 };
 
-                let processed =
-                    render_patch(&patch, input.recipe, &masks, input.lut, &baked_curve, radii)?;
+                let processed = crate::hair::process_patch(
+                    input, &patch, tile.src_x, tile.src_y,
+                    |src| render_patch(src, input.recipe, &masks, input.lut, &baked_curve, radii),
+                )?;
 
                 for dy in 0..tile.dst_h {
                     let src_row = (tile.pad_top + dy) as usize * processed.width as usize;
@@ -224,7 +249,11 @@ impl RenderBackend for CpuBackend {
             dst
         } else {
             let skin_mask = match protected_global_skin.as_ref() {
-                Some(m) => Some(upsample_skin_mask(m, img, radii.mask_gf_radius)?),
+                Some(m) => Some(if m.width == img.width && m.height == img.height {
+                    m.clone()
+                } else {
+                    m.resize_bilinear(img.width, img.height)?
+                }),
                 None => None,
             };
             let blemish_mask = match input.analysis.and_then(|a| a.blemish_mask.as_ref()) {
@@ -263,7 +292,9 @@ impl RenderBackend for CpuBackend {
                 teeth: teeth_mask.as_ref(),
                 lip: lip_mask.as_ref(),
             };
-            render_patch(img, input.recipe, &masks, input.lut, &baked_curve, radii)?
+            crate::hair::process_patch(input, img, 0, 0, |src| {
+                render_patch(src, input.recipe, &masks, input.lut, &baked_curve, radii)
+            })?
         };
 
         // Stage 2b-hair: Hair refinement (RemoveWhiteHair & HairGloss inside BiSeNet hair mask)
@@ -364,17 +395,34 @@ impl RenderBackend for CpuBackend {
                     * subj_retouch.frequency_separation.radius_ratio)
                     .round() as usize)
                     .clamp(2, 64);
-                let blemish_active =
-                    subj_retouch.auto_blemish_removal.enabled && subj_blemish.is_some();
-                if subj_retouch.frequency_separation.skin_evenness > 1e-4
-                    || subj_retouch.frequency_separation.chroma_evenness > 1e-4
-                    || blemish_active
+                if subj_retouch.auto_blemish_removal.enabled
+                    && subj_skin.is_some()
+                    && subj_blemish.is_some()
                 {
-                    frame = apply_frequency_separation_params(
+                    frame = heal_spots(
                         &frame,
-                        &subj_retouch,
                         subj_skin.as_ref(),
                         subj_blemish.as_ref(),
+                        &subj_retouch.auto_blemish_removal,
+                        radii.heal_radius,
+                    )
+                    .into_owned();
+                }
+                if (subj_retouch.frequency_separation.skin_evenness > 1e-4
+                    || !subj_retouch.skin_finish.is_noop())
+                    && let Some(ref s_skin) = subj_skin
+                {
+                    let subj_prot = protected_skin_masks(&frame, s_skin, radii.mask_gf_radius)?;
+                    frame =
+                        apply_frequency_separation(&frame, &subj_retouch, &subj_prot, fs_radius)?;
+                }
+                if subj_retouch.frequency_separation.chroma_evenness > 1e-4
+                    && let Some(ref s_skin) = subj_skin
+                {
+                    frame = apply_chroma_evenness(
+                        &frame,
+                        s_skin,
+                        subj_retouch.frequency_separation.chroma_evenness,
                         fs_radius,
                     )?;
                 }
@@ -801,19 +849,39 @@ pub(crate) fn render_patch(
     baked_curve: &BakedToneCurve,
     radii: PatchRadii,
 ) -> Result<LinearImage> {
+    let skin_masks = masks
+        .skin
+        .map(|m| protected_skin_masks(src, m, radii.mask_gf_radius))
+        .transpose()?;
+    let skin_ref = skin_masks.as_ref().map(|m| &m.skin);
+    let healed = heal_spots(
+        src,
+        skin_ref,
+        masks.blemish,
+        &recipe.retouch.auto_blemish_removal,
+        radii.heal_radius,
+    );
     // Stage 1: Linear color grading, 8-band HSL, tone curve, color grading, 3D LUT
-    let mut img = apply_color_pipeline(src, &recipe.color, masks.skin, lut, baked_curve)?;
+    let mut img = apply_color_pipeline(&healed, &recipe.color, skin_ref, lut, baked_curve)?;
+    drop(healed);
 
     // Stage 1b: Presence & Detail (Denoise -> Clarity -> Texture -> Edge-Masked Sharpening)
     if !recipe.detail.is_noop() {
         img = apply_detail_pipeline(&img, &recipe.detail, radii)?;
     }
 
-    // Stage 2: Edge-preserving Frequency Separation smoothing + Lab chroma evenness + blemish inpainting
+    // Stage 2: Edge-preserving Frequency Separation, Creamy/Dewy Skin Finish & Lab Chroma Evenness
     let fs = &recipe.retouch.frequency_separation;
-    let blemish_active = recipe.retouch.auto_blemish_removal.enabled && masks.blemish.is_some();
-    if fs.skin_evenness > 1e-4 || fs.chroma_evenness > 1e-4 || blemish_active {
-        img = apply_frequency_separation(&img, recipe, masks.skin, masks.blemish, radii.fs_radius)?;
+    let sf = &recipe.retouch.skin_finish;
+    if (fs.skin_evenness > 1e-4 || !sf.is_noop())
+        && let Some(skin_m) = skin_masks.as_ref()
+    {
+        img = apply_frequency_separation(&img, &recipe.retouch, skin_m, radii.fs_radius)?;
+    }
+    if fs.chroma_evenness > 1e-4
+        && let Some(sm) = skin_ref
+    {
+        img = apply_chroma_evenness(&img, sm, fs.chroma_evenness, radii.fs_radius)?;
     }
 
     // Stage 2b: Semantic layered eye retouch, lip-protected teeth whitening, and lip wrinkle repair
@@ -848,6 +916,9 @@ pub fn apply_color_pipeline(
         || color.skin_tone.saturation.abs() > 1e-4
         || color.skin_tone.luminance.abs() > 1e-4;
     let has_grading = !color.color_grading.is_noop();
+    let has_calibration = !color.calibration.is_noop();
+    let calib_mat = color.calibration.to_linear_matrix();
+    let calib_shadow_tint = color.calibration.shadow_tint;
 
     let pixels: Vec<[f32; 4]> = src
         .pixels
@@ -858,6 +929,23 @@ pub fn apply_color_pipeline(
             let mut r = (px[0] * exp_mult * wb[0]).max(0.0);
             let mut g = (px[1] * exp_mult * wb[1]).max(0.0);
             let mut b = (px[2] * exp_mult * wb[2]).max(0.0);
+
+            // 1b. Camera Primary Calibration (3x3 neutral-preserving primary matrix + shadow tint)
+            if has_calibration {
+                let cr = (calib_mat[0][0] * r + calib_mat[0][1] * g + calib_mat[0][2] * b).max(0.0);
+                let cg = (calib_mat[1][0] * r + calib_mat[1][1] * g + calib_mat[1][2] * b).max(0.0);
+                let cb = (calib_mat[2][0] * r + calib_mat[2][1] * g + calib_mat[2][2] * b).max(0.0);
+                r = cr;
+                g = cg;
+                b = cb;
+                if calib_shadow_tint.abs() > 1e-4 {
+                    let y = linear_luma([r, g, b]);
+                    let sw_t = (1.0 - (y / 0.30).clamp(0.0, 1.0)).powi(2);
+                    g = (g * (1.0 - calib_shadow_tint * 0.14 * sw_t)).max(0.0);
+                    r = (r * (1.0 + calib_shadow_tint * 0.07 * sw_t)).max(0.0);
+                    b = (b * (1.0 + calib_shadow_tint * 0.07 * sw_t)).max(0.0);
+                }
+            }
 
             // 2. Smooth Highlights / Shadows / Whites / Blacks in linear space
             if has_tone {
@@ -985,15 +1073,34 @@ pub fn apply_color_pipeline(
                 sb = adj[2];
             }
 
-            // 11. Optional 3D LUT (.cube) trilinear interpolation in sRGB space
+            // 11. Optional 3D LUT (.cube) trilinear interpolation in sRGB space (with optional skin protection)
             if let Some(lut3d) = lut
                 && color.lut_strength > 1e-4
             {
                 let mapped = lut3d.sample([sr, sg, sb]);
-                let t = color.lut_strength;
-                sr = sr + (mapped[0] - sr) * t;
-                sg = sg + (mapped[1] - sg) * t;
-                sb = sb + (mapped[2] - sb) * t;
+                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+                let prot = (sw * color.lut_skin_protect).clamp(0.0, 1.0);
+                if prot > 1e-4 {
+                    let base_l = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                    let map_l = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
+                    let t_luma = color.lut_strength * (1.0 - 0.35 * prot);
+                    let t_chroma = color.lut_strength * (1.0 - 0.85 * prot);
+                    let target_l = base_l + (map_l - base_l) * t_luma;
+                    let bc0 = sr - base_l;
+                    let bc1 = sg - base_l;
+                    let bc2 = sb - base_l;
+                    let mc0 = mapped[0] - map_l;
+                    let mc1 = mapped[1] - map_l;
+                    let mc2 = mapped[2] - map_l;
+                    sr = (target_l + bc0 + (mc0 - bc0) * t_chroma).clamp(0.0, 1.0);
+                    sg = (target_l + bc1 + (mc1 - bc1) * t_chroma).clamp(0.0, 1.0);
+                    sb = (target_l + bc2 + (mc2 - bc2) * t_chroma).clamp(0.0, 1.0);
+                } else {
+                    let t = color.lut_strength;
+                    sr = sr + (mapped[0] - sr) * t;
+                    sg = sg + (mapped[1] - sg) * t;
+                    sb = sb + (mapped[2] - sb) * t;
+                }
             }
 
             [
@@ -1256,308 +1363,219 @@ fn guided_filter_rgb(
     Ok((fr, fg, fb))
 }
 
-/// Stage 2: Edge-preserving Frequency Separation skin smoothing + blemish suppression.
+/// Stage 2: Edge-preserving Frequency Separation & Creamy/Dewy Skin Finish.
 fn apply_frequency_separation(
     src: &LinearImage,
-    recipe: &Recipe,
-    skin_mask: Option<&MaskBuffer>,
-    blemish_mask: Option<&MaskBuffer>,
-    radius: usize,
-) -> Result<LinearImage> {
-    apply_frequency_separation_params(src, &recipe.retouch, skin_mask, blemish_mask, radius)
-}
-
-fn apply_frequency_separation_params(
-    src: &LinearImage,
     retouch: &RetouchPipeline,
-    skin_mask: Option<&MaskBuffer>,
-    blemish_mask: Option<&MaskBuffer>,
+    skin_masks: &ProtectedSkinMasks,
     radius: usize,
 ) -> Result<LinearImage> {
     let w = src.width;
     let h = src.height;
-    let wu = w as usize;
-    let hu = h as usize;
-    let n = wu * hu;
+    let n = (w as usize) * (h as usize);
+
+    let guidance = src.to_luma_mask();
+    let (low_r, low_g, low_b) = guided_filter_rgb(src, &guidance, radius, 0.015)?;
+
+    let smooth_radius = (radius * 2).min(64);
+    let even_r = guided_filter(&guidance, &low_r, smooth_radius, 0.04)?;
+    let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.04)?;
+    let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.04)?;
 
     let evenness = retouch.frequency_separation.skin_evenness;
-    let chroma_evenness = retouch.frequency_separation.chroma_evenness;
     let tex_preserve = retouch.frequency_separation.texture_preserve;
-    let blemish_cfg = &retouch.auto_blemish_removal;
+    let mid_smooth = retouch.skin_finish.mid_tone_smooth;
+    let creamy_glow = retouch.skin_finish.creamy_glow;
+    let dewy_luster = retouch.skin_finish.dewy_luster;
 
-    // 1. Full-resolution multi-scale acne/blemish detection + 2-pass surround-matched inpainting
-    //    Runs at full target resolution inside the feature-protected skin_mask so even small
-    //    full-body faces (where proxy-res acne is 1px) get crisp, complete acne removal without
-    //    touching protected eyes/lips/hair.
-    let working = if blemish_cfg.enabled && blemish_cfg.strength > 1e-4 {
-        let mut combined_blemish = vec![0.0f32; n];
-        if let Some(bm) = blemish_mask {
-            for idx in 0..n {
-                combined_blemish[idx] = bm.data[idx];
+    let pixels: Vec<[f32; 4]> = (0..n)
+        .into_par_iter()
+        .map(|idx| {
+            let orig = src.pixels[idx];
+            let sw = skin_masks.skin.data[idx];
+            let sw_lit = skin_masks.lit.data[idx];
+            if sw <= 1e-4 && sw_lit <= 1e-4 {
+                return orig;
             }
-        }
+            let low = [low_r.data[idx], low_g.data[idx], low_b.data[idx]];
+            let even = [even_r.data[idx], even_g.data[idx], even_b.data[idx]];
+            let y0 = guidance.data[idx];
+            let low_y = linear_luma(low);
+            let even_y = linear_luma(even);
+            let edge = (y0 - low_y).abs() / (y0 + low_y + 0.01);
+            let edge_protect = 1.0 - smoothstep(0.08, 0.32, edge);
+            let mut rgb = [orig[0], orig[1], orig[2]];
 
-        // Compute full-resolution green-channel DoG + Lab a* redness spike strictly inside protected skin
-        let mut green = Vec::with_capacity(n);
-        let mut lab_l = Vec::with_capacity(n);
-        let mut lab_a = Vec::with_capacity(n);
-        for px in &src.pixels {
-            green.push(linear_to_srgb(px[1]));
-            let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
-            lab_l.push(lab[0]);
-            lab_a.push(lab[1]);
-        }
-        let r_small = (radius / 6).clamp(1, 2);
-        let r_med = (radius / 2).clamp(4, 10);
-        let r_large = radius.clamp(8, 18);
-
-        let g_small = box_filter(&green, wu, hu, r_small);
-        let g_med = box_filter(&green, wu, hu, r_med);
-        let g_large = box_filter(&green, wu, hu, r_large);
-
-        let a_small = box_filter(&lab_a, wu, hu, r_small);
-        let a_med = box_filter(&lab_a, wu, hu, r_med);
-        let a_large = box_filter(&lab_a, wu, hu, r_large);
-
-        for idx in 0..n {
-            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-            if sw < 0.35 {
-                combined_blemish[idx] = 0.0;
-                continue;
-            }
-            // Deep-cavity guard: dark neutral cavities (nostrils, eye creases, lash lines) have low L*
-            // and low redness; inflamed dark-red acne (high a*) is still permitted while neutral
-            // shadows/nostrils stay 100% protected.
-            let not_cavity = smoothstep(26.0, 40.0, lab_l[idx])
-                .max(smoothstep(15.0, 24.0, lab_a[idx]) * smoothstep(16.0, 28.0, lab_l[idx]));
-            if not_cavity <= 1e-3 {
-                combined_blemish[idx] = 0.0;
-                continue;
-            }
-            // Also require positive warm redness (a* > 6) for dark-spot triggers so greyish
-            // nostril/crease shadows are never flagged.
-            let warm_acne_gate = smoothstep(5.0, 11.0, lab_a[idx]);
-
-            // Multi-scale dark-spot deficit (hemoglobin absorbs green)
-            let g_def = (g_med[idx] - g_small[idx])
-                .max(g_large[idx] - g_small[idx])
-                .max(0.0);
-            let dark_score = smoothstep(0.025, 0.080, g_def) * warm_acne_gate;
-
-            // Multi-scale local Lab a* redness spike (catches red acne & post-acne marks cleanly!)
-            let a_spike = (a_small[idx] - a_med[idx])
-                .max(a_small[idx] - a_large[idx])
-                .max(0.0);
-            let red_score = smoothstep(2.0, 6.0, a_spike);
-
-            // Combine: inflamed red spots trigger strongly; dark spots only trigger if warm & not a cavity
-            let full_res_score = (red_score.max(dark_score * 0.80)
-                + 0.35 * (red_score * dark_score))
-                .clamp(0.0, 1.0)
-                * sw
-                * not_cavity;
-
-            combined_blemish[idx] = combined_blemish[idx].max(full_res_score) * sw * not_cavity;
-        }
-
-        // Threshold and softly dilate blemish cores by 1-2px so reddish acne halos are also removed
-        let mut core_mask = vec![0.0f32; n];
-        for idx in 0..n {
-            let b_score = combined_blemish[idx];
-            if b_score > blemish_cfg.threshold {
-                core_mask[idx] = ((b_score - blemish_cfg.threshold)
-                    / (1.0 - blemish_cfg.threshold).max(1e-4))
-                .clamp(0.0, 1.0);
-            }
-        }
-        let dilate_r = (radius / 5).clamp(1, 3);
-        let dilated = box_filter(&core_mask, wu, hu, dilate_r);
-        let mut b_blend = vec![0.0f32; n];
-        for idx in 0..n {
-            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-            let m = core_mask[idx].max((dilated[idx] * 1.9).clamp(0.0, 1.0));
-            b_blend[idx] = m * blemish_cfg.strength * sw;
-        }
-
-        // 2-pass clean-surround inpainting (removes both small 2px dots and larger 8-12px pimples cleanly)
-        let mut cur_pixels = src.pixels.clone();
-        for pass in 0..2 {
-            let inpaint_radius = if pass == 0 {
-                (radius / 2).clamp(4, 14)
-            } else {
-                (radius * 3 / 4).clamp(6, 18)
-            };
-            let mut clean_w = vec![0.0f32; n];
-            let mut wr = vec![0.0f32; n];
-            let mut wg = vec![0.0f32; n];
-            let mut wb = vec![0.0f32; n];
-
-            for idx in 0..n {
-                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(1.0);
-                let b_norm = b_blend[idx];
-                // Strictly exclude blemish pixels from contributing to the surround fill
-                let cw = (1.0 - b_norm).powi(3) * sw;
-                clean_w[idx] = cw;
-                let p = cur_pixels[idx];
-                wr[idx] = p[0] * cw;
-                wg[idx] = p[1] * cw;
-                wb[idx] = p[2] * cw;
+            // 2a: Classic edge-preserving chroma & bounded fine-detail frequency separation.
+            // Keep the WGSL path (`freq_sep_retouch.wgsl`) strictly in sync.
+            if evenness > 1e-4 && sw > 1e-4 {
+                let blend = sw * evenness * edge_protect;
+                let dy = ((low_y - y0) * (1.0 - tex_preserve)).clamp(-0.06 * y0, 0.06 * y0);
+                for c in 0..3 {
+                    let fine = (low[c] - low_y) - (rgb[c] - y0);
+                    let coarse = (even[c] - even_y) - (low[c] - low_y);
+                    let chroma = fine * (1.0 - tex_preserve) + coarse;
+                    rgb[c] = (rgb[c] + blend * (chroma + dy)).clamp(0.0, 1.0);
+                }
             }
 
-            let sum_w = box_filter(&clean_w, wu, hu, inpaint_radius);
-            let sum_r = box_filter(&wr, wu, hu, inpaint_radius);
-            let sum_g = box_filter(&wg, wu, hu, inpaint_radius);
-            let sum_b = box_filter(&wb, wu, hu, inpaint_radius);
-
-            cur_pixels = (0..n)
-                .into_par_iter()
-                .map(|idx| {
-                    let orig = cur_pixels[idx];
-                    let t = b_blend[idx];
-                    if t <= 1e-4 || sum_w[idx] <= 1e-5 {
-                        return orig;
+            // 2b: Mid-frequency shading softening (dewy/hydrated skin smoothing)
+            // Softens patchy midtone transitions while keeping strong contours and fine pores.
+            if mid_smooth > 1e-4 && sw > 1e-4 {
+                let mid_edge = (low_y - even_y).abs() / (low_y + even_y + 0.02);
+                let struct_protect = edge_protect * (1.0 - smoothstep(0.14, 0.42, mid_edge));
+                let mid_blend = sw * mid_smooth * struct_protect;
+                if mid_blend > 1e-5 {
+                    let y_cur = linear_luma(rgb);
+                    let mid_dy = (even_y - low_y).clamp(-0.18 * y_cur, 0.24 * y_cur);
+                    let luma_scale = (y_cur + mid_blend * mid_dy) / y_cur.max(1e-4);
+                    for c in 0..3 {
+                        rgb[c] = (rgb[c] * luma_scale).clamp(0.0, 1.0);
                     }
-                    let inv = 1.0 / sum_w[idx];
-                    let fill_r = sum_r[idx] * inv;
-                    let fill_g = sum_g[idx] * inv;
-                    let fill_b = sum_b[idx] * inv;
-                    [
-                        (orig[0] + (fill_r - orig[0]) * t).max(0.0),
-                        (orig[1] + (fill_g - orig[1]) * t).max(0.0),
-                        (orig[2] + (fill_b - orig[2]) * t).max(0.0),
-                        orig[3],
-                    ]
-                })
-                .collect();
-        }
-        LinearImage::from_pixels(w, h, cur_pixels)?
-    } else {
-        src.clone()
-    };
-
-    // 2. True 3-Band Edge-Preserving Frequency Separation:
-    //    - Band 1 (Fine 1-2px): real micro-pores (preserved via `tex_preserve`)
-    //    - Band 2 (Mid 3-14px): bumpy skin texture & uneven tonal blotches (flattened by `evenness`)
-    //    - Band 3 (Macro >14px): 3D facial lighting & bone structure (preserved)
-    let mut cur = if evenness > 1e-4 {
-        let guidance = working.to_luma_mask();
-        let fine_radius = (radius / 5).clamp(1, 3);
-        let (fine_r, fine_g, fine_b) = guided_filter_rgb(&working, &guidance, fine_radius, 0.008)?;
-        let (mid_r, mid_g, mid_b) = guided_filter_rgb(&working, &guidance, radius.clamp(4, 32), 0.035)?;
-
-        let macro_radius = ((radius as f32 * 2.4).round() as usize).clamp(8, 64);
-        let macro_r = guided_filter(&guidance, &mid_r, macro_radius, 0.06)?;
-        let macro_g = guided_filter(&guidance, &mid_g, macro_radius, 0.06)?;
-        let macro_b = guided_filter(&guidance, &mid_b, macro_radius, 0.06)?;
-
-        let mid_keep = (1.0 - evenness * 0.85).clamp(0.10, 1.0);
-        let macro_blend = evenness * 0.40;
-
-        let pixels: Vec<[f32; 4]> = (0..n)
-            .into_par_iter()
-            .map(|idx| {
-                let orig = working.pixels[idx];
-                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-                if sw <= 1e-4 {
-                    return orig;
+                    let chroma_blend = mid_blend * 0.45;
+                    let sy = linear_luma(rgb);
+                    for c in 0..3 {
+                        let target_c = even[c] - even_y;
+                        let cur_c = rgb[c] - sy;
+                        rgb[c] = (rgb[c] + chroma_blend * (target_c - cur_c)).clamp(0.0, 1.0);
+                    }
                 }
+            }
 
-                let hi_r = orig[0] - fine_r.data[idx];
-                let hi_g = orig[1] - fine_g.data[idx];
-                let hi_b = orig[2] - fine_b.data[idx];
-
-                let mid_b_r = fine_r.data[idx] - mid_r.data[idx];
-                let mid_b_g = fine_g.data[idx] - mid_g.data[idx];
-                let mid_b_b = fine_b.data[idx] - mid_b.data[idx];
-
-                let base_r = mid_r.data[idx] + (macro_r.data[idx] - mid_r.data[idx]) * macro_blend;
-                let base_g = mid_g.data[idx] + (macro_g.data[idx] - mid_g.data[idx]) * macro_blend;
-                let base_b = mid_b.data[idx] + (macro_b.data[idx] - mid_b.data[idx]) * macro_blend;
-
-                let ret_r = (base_r + mid_b_r * mid_keep + hi_r * tex_preserve).max(0.0);
-                let ret_g = (base_g + mid_b_g * mid_keep + hi_g * tex_preserve).max(0.0);
-                let ret_b = (base_b + mid_b_b * mid_keep + hi_b * tex_preserve).max(0.0);
-
-                // A large relative luminance jump is usually a structural edge
-                // (lash, brow, hair or rim light), even inside a soft skin mask.
-                // Limit cross-edge mixing without suppressing fine skin texture.
-                let y = guidance.data[idx];
-                let base_y = linear_luma([base_r, base_g, base_b]);
-                let contrast = (y - base_y).abs() / (y + base_y + 0.02);
-                let sw = sw * (1.0 - smoothstep(0.08, 0.35, contrast));
-                [
-                    orig[0] + (ret_r - orig[0]) * sw,
-                    orig[1] + (ret_g - orig[1]) * sw,
-                    orig[2] + (ret_b - orig[2]) * sw,
-                    orig[3],
-                ]
-            })
-            .collect();
-        LinearImage::from_pixels(w, h, pixels)?
-    } else {
-        working
-    };
-
-    // 3. Separate CIE Lab a*/b* chroma blotch smoothing (eliminates redness/patchiness while keeping L* pores 100% crisp)
-    if chroma_evenness > 1e-4 {
-        let guidance = cur.to_luma_mask();
-        let mut lab_l = Vec::with_capacity(n);
-        let mut lab_a = Vec::with_capacity(n);
-        let mut lab_b = Vec::with_capacity(n);
-        for px in &cur.pixels {
-            let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
-            lab_l.push(lab[0]);
-            // Normalize a*/b* into ~[0, 1] for guided_filter clamp safety
-            lab_a.push(((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0));
-            lab_b.push(((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0));
-        }
-        let chroma_radius = (radius * 2).clamp(3, 64);
-        let smooth_a = guided_filter(
-            &guidance,
-            &MaskBuffer {
-                width: w,
-                height: h,
-                data: lab_a.clone(),
-            },
-            chroma_radius,
-            0.025,
-        )?;
-        let smooth_b = guided_filter(
-            &guidance,
-            &MaskBuffer {
-                width: w,
-                height: h,
-                data: lab_b.clone(),
-            },
-            chroma_radius,
-            0.025,
-        )?;
-
-        let pixels: Vec<[f32; 4]> = (0..n)
-            .into_par_iter()
-            .map(|idx| {
-                let orig = cur.pixels[idx];
-                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-                let t = sw * chroma_evenness;
-                if t <= 1e-4 {
-                    return orig;
+            // 2c: Creamy subsurface-like velvet glow (skin-confined soft-focus diffusion)
+            if creamy_glow > 1e-4 && sw > 1e-4 {
+                let glow_w = sw * creamy_glow * (0.45 + 0.55 * edge_protect);
+                if glow_w > 1e-5 {
+                    for c in 0..3 {
+                        let s_cur = linear_to_srgb(rgb[c]);
+                        let s_even = linear_to_srgb(even[c]);
+                        let screen_c = 1.0 - (1.0 - s_cur) * (1.0 - s_even * 0.68);
+                        let veil_c = s_cur + 0.28 * (s_even - s_cur);
+                        let creamy_srgb = veil_c + 0.55 * (screen_c - veil_c);
+                        let mixed_srgb = s_cur + glow_w * (creamy_srgb - s_cur);
+                        rgb[c] = soft_shoulder(srgb_to_linear(mixed_srgb));
+                    }
                 }
-                let a_orig = lab_a[idx] * 256.0 - 128.0;
-                let b_orig = lab_b[idx] * 256.0 - 128.0;
-                let a_sm = smooth_a.data[idx] * 256.0 - 128.0;
-                let b_sm = smooth_b.data[idx] * 256.0 - 128.0;
-                let rgb = lab_to_linear_rgb([
-                    lab_l[idx],
-                    a_orig + (a_sm - a_orig) * t,
-                    b_orig + (b_sm - b_orig) * t,
-                ]);
-                [rgb[0], rgb[1], rgb[2], orig[3]]
-            })
-            .collect();
-        cur = LinearImage::from_pixels(w, h, pixels)?;
+            }
+
+            // 2d: Dewy specular luster (+1) or matte-velvet anti-shine (-1) on lit skin planes
+            if dewy_luster.abs() > 1e-4 && sw_lit > 1e-4 {
+                let y_cur = linear_luma(rgb);
+                let rel_y = y_cur / even_y.max(0.02);
+                if dewy_luster > 0.0 {
+                    let spec_gate = smoothstep(0.98, 1.28, rel_y)
+                        * smoothstep(0.06, 0.18, y_cur)
+                        * (1.0 - smoothstep(0.82, 0.98, y_cur));
+                    let broad_sheen = smoothstep(0.20, 0.55, linear_to_srgb(even_y))
+                        * smoothstep(0.92, 1.12, rel_y);
+                    let dewy_w = sw_lit * dewy_luster * (0.65 * spec_gate + 0.35 * broad_sheen);
+                    if dewy_w > 1e-5 {
+                        let gain = 1.0 + 0.42 * dewy_w;
+                        let lifted = [rgb[0] * gain, rgb[1] * gain, rgb[2] * gain];
+                        let neutral = linear_luma(lifted);
+                        let desat = 0.18 * dewy_w;
+                        for c in 0..3 {
+                            let mixed = lifted[c] * (1.0 - desat) + neutral * desat;
+                            rgb[c] = soft_shoulder(mixed);
+                        }
+                    }
+                } else {
+                    let matte = -dewy_luster;
+                    let local_peak =
+                        smoothstep(1.06, 1.38, rel_y) * smoothstep(0.18, 0.45, y_cur);
+                    let broad_glare = smoothstep(0.35, 0.72, y_cur);
+                    let peak_w = sw_lit * matte * local_peak;
+                    let glare_w = sw_lit * matte * broad_glare;
+                    if peak_w > 1e-5 {
+                        let blend = 0.72 * peak_w;
+                        for c in 0..3 {
+                            let target = rgb[c].min(even[c] * 1.08);
+                            rgb[c] = (rgb[c] + blend * (target - rgb[c])).clamp(0.0, 1.0);
+                        }
+                    }
+                    if glare_w > 1e-5 {
+                        let atten = 1.0 - 0.26 * glare_w;
+                        let y_mid = linear_luma(rgb);
+                        let chroma_boost = 1.0 + 0.16 * glare_w;
+                        for c in 0..3 {
+                            let ch = rgb[c] - y_mid;
+                            rgb[c] = ((y_mid + ch * chroma_boost) * atten).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+
+            [rgb[0], rgb[1], rgb[2], orig[3]]
+        })
+        .collect();
+
+    LinearImage::from_pixels(w, h, pixels)
+}
+
+/// Separate CIE Lab `a*/b*` chroma blotch smoothing (eliminates redness/patchiness while keeping `L*` pores crisp).
+fn apply_chroma_evenness(
+    src: &LinearImage,
+    skin_mask: &MaskBuffer,
+    chroma_evenness: f32,
+    radius: usize,
+) -> Result<LinearImage> {
+    let w = src.width;
+    let h = src.height;
+    let n = (w as usize) * (h as usize);
+    let guidance = src.to_luma_mask();
+    let mut lab_l = Vec::with_capacity(n);
+    let mut lab_a = Vec::with_capacity(n);
+    let mut lab_b = Vec::with_capacity(n);
+    for px in &src.pixels {
+        let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+        lab_l.push(lab[0]);
+        lab_a.push(((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0));
+        lab_b.push(((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0));
     }
+    let chroma_radius = (radius * 2).clamp(3, 64);
+    let smooth_a = guided_filter(
+        &guidance,
+        &MaskBuffer {
+            width: w,
+            height: h,
+            data: lab_a.clone(),
+        },
+        chroma_radius,
+        0.025,
+    )?;
+    let smooth_b = guided_filter(
+        &guidance,
+        &MaskBuffer {
+            width: w,
+            height: h,
+            data: lab_b.clone(),
+        },
+        chroma_radius,
+        0.025,
+    )?;
 
-    Ok(cur)
+    let pixels: Vec<[f32; 4]> = (0..n)
+        .into_par_iter()
+        .map(|idx| {
+            let orig = src.pixels[idx];
+            let sw = skin_mask.data[idx];
+            let t = sw * chroma_evenness;
+            if t <= 1e-4 {
+                return orig;
+            }
+            let a_orig = lab_a[idx] * 256.0 - 128.0;
+            let b_orig = lab_b[idx] * 256.0 - 128.0;
+            let a_sm = smooth_a.data[idx] * 256.0 - 128.0;
+            let b_sm = smooth_b.data[idx] * 256.0 - 128.0;
+            let rgb = lab_to_linear_rgb([
+                lab_l[idx],
+                a_orig + (a_sm - a_orig) * t,
+                b_orig + (b_sm - b_orig) * t,
+            ]);
+            [rgb[0], rgb[1], rgb[2], orig[3]]
+        })
+        .collect();
+    LinearImage::from_pixels(w, h, pixels)
 }
 
 /// Estimate robust trimmed-mean CIE Lab `(L*, a*, b*)` inside a protected skin mask,
@@ -2040,34 +2058,7 @@ pub fn apply_geometry(src: &LinearImage, geom: &GeometryPipeline) -> Result<Line
                 // 1. Output normalized coords -> cropped space inside rotated frame
                 let u_out = (x as f32 + 0.5) / out_w as f32;
                 let v_out = (y as f32 + 0.5) / out_h as f32;
-                let u_crop = rg.crop_x + u_out * rg.crop_w;
-                let v_crop = rg.crop_y + v_out * rg.crop_h;
-
-                // 2. Inverse straighten rotation around center (0.5, 0.5) with aspect correction
-                let dx = (u_crop - 0.5) * rg.inv_zoom * aspect;
-                let dy = (v_crop - 0.5) * rg.inv_zoom;
-                // Inverse of clockwise theta is counter-clockwise (-theta)
-                let rx = dx * rg.cos_theta + dy * rg.sin_theta;
-                let ry = -dx * rg.sin_theta + dy * rg.cos_theta;
-                let mut u_rot = rx / aspect + 0.5;
-                let mut v_rot = ry + 0.5;
-
-                // 3. Flips in rotated frame
-                if rg.flip_h {
-                    u_rot = 1.0 - u_rot;
-                }
-                if rg.flip_v {
-                    v_rot = 1.0 - v_rot;
-                }
-
-                // 4. Inverse quarter-turn rotation back to source UV
-                let (u_src, v_src) = match rg.rot_quadrants {
-                    1 => (v_rot, 1.0 - u_rot),       // 90° CW -> inverse is 90° CCW
-                    2 => (1.0 - u_rot, 1.0 - v_rot), // 180°
-                    3 => (1.0 - v_rot, u_rot),       // 270° CW -> inverse is 90° CW
-                    _ => (u_rot, v_rot),
-                };
-
+                let (u_src, v_src) = rg.source_uv(u_out, v_out, aspect);
                 let src_x = u_src * src.width as f32 - 0.5;
                 let src_y = v_src * src.height as f32 - 0.5;
                 let mut px = src.sample_bicubic(src_x, src_y);
@@ -2239,7 +2230,8 @@ mod tests {
         img.pixels[bump] = [0.28, 0.20, 0.14, 1.0];
         let mut retouch = RetouchPipeline::default();
         retouch.frequency_separation.skin_evenness = 0.8;
-        let out = apply_frequency_separation_params(&img, &retouch, Some(&skin), None, 6).unwrap();
+        let skin_masks = protected_skin_masks(&img, &skin, 6).unwrap();
+        let out = apply_frequency_separation(&img, &retouch, &skin_masks, 6).unwrap();
         assert_eq!(out.pixels[lash], img.pixels[lash]);
         assert!(out.pixels[bump][1] > img.pixels[bump][1] + 0.001);
     }
@@ -2375,12 +2367,12 @@ mod tests {
         }
 
         let analysis = luminars_vision::VisionAnalysis {
+            hair_mask: None,
             backend_name: "test".into(),
             skin_mask,
             eye_mask: Some(eye_mask),
             teeth_mask: Some(teeth_mask),
             lip_mask: None,
-            hair_mask: None,
             blemish_mask: None,
             blemish_count: 0,
             faces: Vec::new(),
@@ -2453,12 +2445,12 @@ mod tests {
         };
 
         let analysis = luminars_vision::VisionAnalysis {
+            hair_mask: None,
             backend_name: "test".into(),
             skin_mask: MaskBuffer::filled(32, 32, 0.0).unwrap(),
             eye_mask: None,
             teeth_mask: None,
             lip_mask: None,
-            hair_mask: None,
             blemish_mask: None,
             blemish_count: 0,
             faces: vec![face],

@@ -81,13 +81,15 @@ fn make_synthetic_scene(w: u32, h: u32) -> (LinearImage, VisionAnalysis, Lut3D) 
         ],
     };
 
+    let mut hair = MaskBuffer::filled(w, h, 0.).unwrap();
+    hair.data[..(w * (h / 6)) as usize].fill(1.);
     let analysis = VisionAnalysis {
+        hair_mask: Some(hair),
         backend_name: "synthetic-parity".into(),
         skin_mask: skin,
         eye_mask: Some(eye),
         teeth_mask: Some(teeth),
         lip_mask: None,
-        hair_mask: None,
         blemish_mask: Some(blemish),
         blemish_count: 1,
         faces: vec![face],
@@ -172,8 +174,17 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     recipe.color.color_grading.highlights.hue = 42.0;
     recipe.color.color_grading.highlights.saturation = 0.15;
     recipe.color.color_grading.balance = 0.10;
-    // 3D LUT
+    // Camera Primary Calibration
+    recipe.color.calibration.shadow_tint = 0.12;
+    recipe.color.calibration.red_hue = 0.15;
+    recipe.color.calibration.red_saturation = 0.18;
+    recipe.color.calibration.green_hue = 0.10;
+    recipe.color.calibration.green_saturation = -0.12;
+    recipe.color.calibration.blue_hue = -0.08;
+    recipe.color.calibration.blue_saturation = 0.20;
+    // 3D LUT with portrait skin hue protection
     recipe.color.lut_strength = 0.65;
+    recipe.color.lut_skin_protect = 0.65;
 
     // Presence & Detail Panel
     recipe.detail.denoise.luminance = 0.25;
@@ -186,11 +197,18 @@ fn wgpu_matches_cpu_across_full_pipeline_and_tiling() {
     // Semantic Portrait Retouching
     recipe.retouch.frequency_separation.skin_evenness = 0.55;
     recipe.retouch.frequency_separation.texture_preserve = 0.82;
+    recipe.retouch.skin_finish.mid_tone_smooth = 0.50;
+    recipe.retouch.skin_finish.creamy_glow = 0.40;
+    recipe.retouch.skin_finish.dewy_luster = 0.35;
     recipe.retouch.auto_blemish_removal.enabled = true;
     recipe.retouch.auto_blemish_removal.threshold = 0.4;
     recipe.retouch.auto_blemish_removal.strength = 0.8;
     recipe.retouch.eye_brighten = 0.45;
     recipe.retouch.teeth_whiten = 0.50;
+    recipe.retouch.gray_hair_removal.strength = 0.75;
+    recipe.retouch.hair_recolor.strength = 0.6;
+    recipe.retouch.hair_texture = 0.2;
+    recipe.retouch.hair_shine = 0.3;
 
     // Semantic Liquify
     recipe.liquify.jawline_slim = 0.35;

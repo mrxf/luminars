@@ -244,3 +244,217 @@ fn real_ort_bisenet_and_facemesh_pipeline() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn build_constant_onnx_model_multi_input(
+    inputs: &[(&str, &[i64])],
+    outputs: &[(&str, &[i64], &[f32])],
+) -> Vec<u8> {
+    let mut graph = Vec::new();
+    for (out_name, dims, data) in outputs {
+        let node = encode_constant_node(out_name, dims, data);
+        push_len_delim(&mut graph, 1, &node);
+    }
+    push_string(&mut graph, 2, "luminars_color_match_test_graph");
+    for (in_name, dims) in inputs {
+        let in_vi = encode_value_info(in_name, dims);
+        push_len_delim(&mut graph, 11, &in_vi);
+    }
+    for (out_name, dims, _) in outputs {
+        let out_vi = encode_value_info(out_name, dims);
+        push_len_delim(&mut graph, 12, &out_vi);
+    }
+
+    let mut opset = Vec::new();
+    push_string(&mut opset, 1, "");
+    push_int64(&mut opset, 2, 13);
+
+    let mut model = Vec::new();
+    push_int64(&mut model, 1, 7);
+    push_len_delim(&mut model, 7, &graph);
+    push_len_delim(&mut model, 8, &opset);
+    model
+}
+
+#[test]
+fn real_ort_neural_adalut_direct_3d_lut_match() {
+    use luminars_vision::{ColorMatchConfig, ColorMatchMode, match_color_style};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "luminars_onnx_adalut_e2e_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Synthesize a 2-input Direct 3D LUT ONNX model:
+    // inputs: source [1,3,16,16], reference [1,3,16,16] -> output: [1, 3, 9, 9, 9] warm golden LUT
+    let n = 9usize;
+    let n3 = n * n * n;
+    let mut lut_tensor = vec![0.0f32; 3 * n3];
+    let max_idx = (n - 1) as f32;
+    for b in 0..n {
+        for g in 0..n {
+            for r in 0..n {
+                let idx = (b * n + g) * n + r;
+                let rf = r as f32 / max_idx;
+                let gf = g as f32 / max_idx;
+                let bf = b as f32 / max_idx;
+                lut_tensor[idx] = (rf * 1.12 + 0.04).clamp(0.0, 1.0);
+                lut_tensor[n3 + idx] = (gf * 1.02 + 0.01).clamp(0.0, 1.0);
+                lut_tensor[2 * n3 + idx] = (bf * 0.80).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    let model_bytes = build_constant_onnx_model_multi_input(
+        &[("source", &[1, 3, 16, 16]), ("reference", &[1, 3, 16, 16])],
+        &[("lut_3d", &[1, 3, 9, 9, 9], &lut_tensor)],
+    );
+    let model_path = tmp.join("adalut_color_match_256.onnx");
+    std::fs::write(&model_path, &model_bytes).unwrap();
+
+    let mut registry = ModelRegistry::with_dir(&tmp, ExecutionProvider::Cpu);
+    if let Some(spec) = registry
+        .catalog
+        .iter_mut()
+        .find(|m| m.filename == "adalut_color_match_256.onnx")
+    {
+        spec.sha256 = Some(compute_file_sha256(&model_path).unwrap());
+    }
+
+    let mut src = LinearImage::new(32, 32).unwrap();
+    let mut ref_img = LinearImage::new(32, 32).unwrap();
+    for i in 0..src.pixels.len() {
+        let t = (i % 32) as f32 / 31.0;
+        src.pixels[i] = [0.2 + 0.4 * t, 0.2 + 0.4 * t, 0.2 + 0.4 * t, 1.0];
+        ref_img.pixels[i] = [0.3 + 0.5 * t, 0.2 + 0.3 * t, 0.1 + 0.1 * t, 1.0];
+    }
+
+    let cfg = ColorMatchConfig {
+        mode: ColorMatchMode::NeuralOnnx,
+        strength: 1.0,
+        skin_protect: 0.5,
+        preserve_luma: 0.0,
+        lut_size: 17,
+        smooth_iterations: 0,
+    };
+
+    let out = match_color_style(&src, &ref_img, None, None, &cfg, &registry, None).unwrap();
+    assert_eq!(out.backend_used, "onnx-neural-adalut");
+    assert_eq!(out.lut.size, 17);
+
+    let probe = out.lut.sample([0.5, 0.5, 0.5]);
+    assert!(
+        probe[0] > 0.58 && probe[2] < 0.42,
+        "expected warm golden neural 3D LUT output, got {probe:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn real_ort_neural_style_proxy_distills_to_3d_lut() {
+    use luminars_core::color::linear_to_srgb;
+    use luminars_vision::{ColorMatchConfig, ColorMatchMode, match_color_style};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "luminars_onnx_style_distill_e2e_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Synthesize a 6-channel concat stylized RGB proxy ONNX model:
+    // input: concat_src_ref [1, 6, 16, 16] -> output: stylized [1, 3, 16, 16] (cool cinematic shift)
+    let w = 16usize;
+    let h = 16usize;
+    let hw = w * h;
+    let mut src = LinearImage::new(w as u32, h as u32).unwrap();
+    let mut ref_img = LinearImage::new(w as u32, h as u32).unwrap();
+    let mut stylized_nchw = vec![0.0f32; 3 * hw];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let fx = x as f32 / (w - 1) as f32;
+            let fy = y as f32 / (h - 1) as f32;
+            let lin = [0.05 + 0.55 * fx, 0.05 + 0.55 * fy, 0.05 + 0.55 * (1.0 - fx), 1.0];
+            src.pixels[idx] = lin;
+            ref_img.pixels[idx] = [0.05, 0.25, 0.45, 1.0];
+
+            let sr = linear_to_srgb(lin[0]);
+            let sg = linear_to_srgb(lin[1]);
+            let sb = linear_to_srgb(lin[2]);
+            // Apply cool cinematic transform in sRGB: attenuate R, boost B
+            stylized_nchw[idx] = (sr * 0.78).clamp(0.0, 1.0);
+            stylized_nchw[hw + idx] = (sg * 0.98 + 0.02).clamp(0.0, 1.0);
+            stylized_nchw[2 * hw + idx] = (sb * 1.12 + 0.08).clamp(0.0, 1.0);
+        }
+    }
+
+    let model_bytes = build_constant_onnx_model_multi_input(
+        &[("concat_input", &[1, 6, 16, 16])],
+        &[("stylized_rgb", &[1, 3, 16, 16], &stylized_nchw)],
+    );
+    let model_path = tmp.join("adalut_color_match_256.onnx");
+    std::fs::write(&model_path, &model_bytes).unwrap();
+
+    let registry = ModelRegistry::with_dir(&tmp, ExecutionProvider::Cpu);
+    let cfg = ColorMatchConfig {
+        mode: ColorMatchMode::Auto,
+        strength: 1.0,
+        skin_protect: 0.4,
+        preserve_luma: 0.0,
+        lut_size: 17,
+        smooth_iterations: 1,
+    };
+
+    let out = match_color_style(&src, &ref_img, None, None, &cfg, &registry, None).unwrap();
+    assert_eq!(out.backend_used, "onnx-neural-style-distilled-lut");
+    assert_eq!(out.lut.size, 17);
+
+    let probe = out.lut.sample([0.5, 0.5, 0.5]);
+    assert!(
+        probe[2] > probe[0] + 0.15,
+        "expected distilled LUT to capture cool cinematic shift (B >> R), got {probe:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn segformer_takes_priority_and_vitmatte_preserves_known_classes() {
+    let dir = std::env::temp_dir().join(format!("luminars_hair_ort_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut logits = vec![-8.; 19 * 32 * 32];
+    for i in 0..1024 {
+        let class = if i < 512 { 17 } else { 1 };
+        logits[class * 1024 + i] = 8.;
+    }
+    let parser = build_constant_onnx_model(
+        "image",
+        &[1, 3, 32, 32],
+        &[("logits", &[1, 19, 32, 32], &logits)],
+    );
+    std::fs::write(dir.join("segformer_b2.onnx"), parser).unwrap();
+    std::fs::write(dir.join("bisenet_face_parsing_512.onnx"), b"unused").unwrap();
+    let matte = build_constant_onnx_model(
+        "pixel_values",
+        &[1, 4, 32, 32],
+        &[("alphas", &[1, 1, 32, 32], &[0.37; 1024])],
+    );
+    std::fs::write(dir.join("vitmatte_b_512.onnx"), matte).unwrap();
+    let reg = ModelRegistry::with_dir(&dir, ExecutionProvider::Cpu);
+    let provider = create_best_vision_provider(&reg);
+    assert_eq!(provider.name(), "onnx-segformer-b2");
+    let proxy = LinearImage::new(32, 32).unwrap();
+    let analysis = provider.analyze_proxy(&proxy).unwrap();
+    assert!(analysis.hair_mask.as_ref().unwrap().data[0] > 0.99);
+    let source = LinearImage::new(64, 64).unwrap();
+    let refined = provider.refine_hair(&source, &analysis).unwrap().unwrap();
+    assert_eq!(refined.backend_name, "onnx-segformer-b2+vitmatte-b");
+    let mask = refined.hair_mask.unwrap();
+    assert_eq!(mask.width, 64);
+    assert_eq!(mask.data[0], 1.);
+    assert!((mask.data[32 * 64 + 27] - 0.37).abs() < 1e-5);
+    assert_eq!(mask.data[63 * 64], 0.);
+    std::fs::remove_dir_all(dir).unwrap();
+}

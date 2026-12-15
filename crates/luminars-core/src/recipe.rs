@@ -111,6 +111,7 @@ impl Recipe {
         check("color.skin_tone.saturation", c.skin_tone.saturation, -1.0, 1.0)?;
         check("color.skin_tone.luminance", c.skin_tone.luminance, -1.0, 1.0)?;
         check("color.lut_strength", c.lut_strength, 0.0, 1.0)?;
+        check("color.lut_skin_protect", c.lut_skin_protect, 0.0, 1.0)?;
 
         for (band_name, band) in c.hsl.named_bands() {
             check(&format!("color.hsl.{band_name}.hue"), band.hue, -30.0, 30.0)?;
@@ -172,6 +173,15 @@ impl Recipe {
             )?;
         }
         check("color.color_grading.balance", cg.balance, -1.0, 1.0)?;
+
+        let cal = &c.calibration;
+        check("color.calibration.shadow_tint", cal.shadow_tint, -1.0, 1.0)?;
+        check("color.calibration.red_hue", cal.red_hue, -1.0, 1.0)?;
+        check("color.calibration.red_saturation", cal.red_saturation, -1.0, 1.0)?;
+        check("color.calibration.green_hue", cal.green_hue, -1.0, 1.0)?;
+        check("color.calibration.green_saturation", cal.green_saturation, -1.0, 1.0)?;
+        check("color.calibration.blue_hue", cal.blue_hue, -1.0, 1.0)?;
+        check("color.calibration.blue_saturation", cal.blue_saturation, -1.0, 1.0)?;
 
         // ---- Detail Pipeline ----
         let d = &self.detail;
@@ -325,11 +335,16 @@ pub struct ColorPipeline {
     pub tone_curve: ToneCurve,
     /// Three-way split toning / Color Grading wheels (Shadows, Midtones, Highlights + Balance).
     pub color_grading: ColorGrading,
-    /// Optional path to an Adobe `.cube` 3D LUT file.
+    /// Camera primary calibration (RGB primary hue/saturation + shadow tint, matching ACR/Lightroom Calibration).
+    pub calibration: CameraCalibration,
+    /// Optional path to an Adobe `.cube` 3D LUT file (or an Adobe `.xmp` Creative Profile containing `crs:RGBTable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lut_path: Option<PathBuf>,
     /// Blending opacity of the 3D LUT (`[0.0, 1.0]`).
     pub lut_strength: f32,
+    /// Skin chroma protection when applying a 3D LUT / color match (`[0.0, 1.0]`; higher preserves
+    /// natural skin hue while still transferring tonal contrast and full background color grading).
+    pub lut_skin_protect: f32,
 }
 
 impl Default for ColorPipeline {
@@ -351,9 +366,109 @@ impl Default for ColorPipeline {
             skin_tone: SkinToneAdjust::default(),
             tone_curve: ToneCurve::default(),
             color_grading: ColorGrading::default(),
+            calibration: CameraCalibration::default(),
             lut_path: None,
             lut_strength: 1.0,
+            lut_skin_protect: 0.0,
         }
+    }
+}
+
+/// Lightroom / ACR Camera Calibration primary hue/saturation & shadow tint controls.
+///
+/// All values are normalized to `[-1.0, +1.0]` (mapping directly from ACR `[-100, +100]`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct CameraCalibration {
+    /// Green-magenta tint bias in deep shadows (`[-1.0, +1.0]`).
+    pub shadow_tint: f32,
+    /// Red primary hue rotation (`[-1.0, +1.0]`; positive shifts Red toward Orange/Yellow).
+    pub red_hue: f32,
+    /// Red primary saturation (`[-1.0, +1.0]`).
+    pub red_saturation: f32,
+    /// Green primary hue rotation (`[-1.0, +1.0]`; positive shifts Green toward Cyan/Blue).
+    pub green_hue: f32,
+    /// Green primary saturation (`[-1.0, +1.0]`).
+    pub green_saturation: f32,
+    /// Blue primary hue rotation (`[-1.0, +1.0]`; positive shifts Blue toward Purple/Magenta).
+    pub blue_hue: f32,
+    /// Blue primary saturation (`[-1.0, +1.0]`).
+    pub blue_saturation: f32,
+}
+
+impl CameraCalibration {
+    pub fn is_noop(&self) -> bool {
+        self.shadow_tint.abs() < 1e-4
+            && self.red_hue.abs() < 1e-4
+            && self.red_saturation.abs() < 1e-4
+            && self.green_hue.abs() < 1e-4
+            && self.green_saturation.abs() < 1e-4
+            && self.blue_hue.abs() < 1e-4
+            && self.blue_saturation.abs() < 1e-4
+    }
+
+    /// Build a row-normalized 3×3 linear RGB primary calibration matrix (`M * [1,1,1]^T = [1,1,1]^T`).
+    ///
+    /// Preserves exact neutral grays while rotating & scaling Red, Green, and Blue primaries
+    /// smoothly in linear Rec.709 light.
+    pub fn to_linear_matrix(&self) -> [[f32; 3]; 3] {
+        if self.red_hue.abs() < 1e-4
+            && self.red_saturation.abs() < 1e-4
+            && self.green_hue.abs() < 1e-4
+            && self.green_saturation.abs() < 1e-4
+            && self.blue_hue.abs() < 1e-4
+            && self.blue_saturation.abs() < 1e-4
+        {
+            return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        }
+
+        // Rotate each basis primary around the neutral gray axis u = (1, 1, 1)/sqrt(3)
+        // using Rodrigues' rotation formula, then scale its chromatic deviation from gray.
+        let inv_s3 = 1.0 / 3.0f32.sqrt();
+        let u = [inv_s3, inv_s3, inv_s3];
+        let rotate_and_sat = |basis: [f32; 3], hue: f32, sat: f32| -> [f32; 3] {
+            // Negative angle aligns positive hue with ACR convention (R->Y, G->C, B->M)
+            let theta = -hue * 24.0f32.to_radians();
+            let (s, c) = theta.sin_cos();
+            let dot = basis[0] * u[0] + basis[1] * u[1] + basis[2] * u[2];
+            let cross = [
+                u[1] * basis[2] - u[2] * basis[1],
+                u[2] * basis[0] - u[0] * basis[2],
+                u[0] * basis[1] - u[1] * basis[0],
+            ];
+            let mut v = [
+                basis[0] * c + cross[0] * s + u[0] * dot * (1.0 - c),
+                basis[1] * c + cross[1] * s + u[1] * dot * (1.0 - c),
+                basis[2] * c + cross[2] * s + u[2] * dot * (1.0 - c),
+            ];
+            let avg = (v[0] + v[1] + v[2]) / 3.0;
+            let scale = (1.0 + sat * 0.45).clamp(0.25, 1.85);
+            v[0] = avg + (v[0] - avg) * scale;
+            v[1] = avg + (v[1] - avg) * scale;
+            v[2] = avg + (v[2] - avg) * scale;
+            v
+        };
+
+        let col_r = rotate_and_sat([1.0, 0.0, 0.0], self.red_hue, self.red_saturation);
+        let col_g = rotate_and_sat([0.0, 1.0, 0.0], self.green_hue, self.green_saturation);
+        let col_b = rotate_and_sat([0.0, 0.0, 1.0], self.blue_hue, self.blue_saturation);
+
+        let mut m = [
+            [col_r[0], col_g[0], col_b[0]],
+            [col_r[1], col_g[1], col_b[1]],
+            [col_r[2], col_g[2], col_b[2]],
+        ];
+
+        // Normalize each row to sum to 1.0 so neutral grays remain invariant
+        for row in &mut m {
+            let sum = row[0] + row[1] + row[2];
+            if sum.abs() > 1e-5 {
+                row[0] /= sum;
+                row[1] /= sum;
+                row[2] /= sum;
+            }
+        }
+        m
     }
 }
 
@@ -559,10 +674,12 @@ pub struct DenoiseConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct RetouchPipeline {
-    /// Automatic isolated skin blemish attenuation / surround-matched local inpainting.
+    /// Repair isolated skin spots from surrounding clean skin independently of smoothing.
     pub auto_blemish_removal: BlemishRemovalConfig,
     /// Edge-preserving Frequency Separation skin smoothing (high-frequency pore preservation).
     pub frequency_separation: FrequencySeparationConfig,
+    /// Creamy / dewy skin texture finish (mid-tone shading softening, velvet glow, specular luster).
+    pub skin_finish: SkinFinishConfig,
     /// Perceptual CIE Lab skin-tone unification (removes blotchy redness/yellowing or aligns across subjects).
     pub skin_unify: SkinUnifyConfig,
     /// Brighten sclera / catchlights inside semantic eye mask (`[0.0, 1.0]`).
@@ -573,10 +690,63 @@ pub struct RetouchPipeline {
     pub teeth_whiten: f32,
     /// Lip texture refinement (vertical lip-wrinkle smoothing & subtle moisture sheen).
     pub lip_retouch: LipRetouchConfig,
-    /// Hair refinement (white/grey hair removal & subtle hair gloss inside BiSeNet hair mask).
+    /// Hair refinement (`RemoveWhiteHair` & `HairGloss` inside semantic hair mask).
     pub hair_retouch: HairRetouchConfig,
+    /// Restore isolated, low-chroma bright strands from neighboring hair.
+    pub gray_hair_removal: GrayHairRemoval,
+    /// Tint the hair body while retaining root shadows and specular highlights.
+    pub hair_recolor: HairRecolor,
+    /// Reduce or enhance broad hair highlights ([-1, 1]).
+    pub hair_shine: f32,
+    /// Soften or accentuate local strand contrast ([-1, 1]).
+    pub hair_texture: f32,
     /// Neutral-gray Dodge & Burn 3D facial light sculpting (contour, under-eye bags, nasolabial folds).
     pub light_sculpt: LightSculptConfig,
+}
+
+impl RetouchPipeline {
+    pub fn hair_active(&self) -> bool {
+        (self.gray_hair_removal.strength > 0.0 && self.gray_hair_removal.threshold < 1.0)
+            || self.hair_recolor.strength > 0.0
+            || self.hair_shine != 0.0
+            || self.hair_texture != 0.0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GrayHairRemoval {
+    /// Blending strength in [0, 1]. Zero disables strand repair.
+    pub strength: f32,
+    /// Minimum strand confidence in [0, 1]. Higher values are more selective.
+    pub threshold: f32,
+}
+
+impl Default for GrayHairRemoval {
+    fn default() -> Self {
+        Self {
+            strength: 0.0,
+            threshold: 0.42,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HairRecolor {
+    /// Dye swatch in 8-bit sRGB, e.g. [112, 65, 44] for chestnut.
+    pub color_srgb: [u8; 3],
+    /// Blending strength in [0, 1]. Zero disables dye.
+    pub strength: f32,
+}
+
+impl Default for HairRecolor {
+    fn default() -> Self {
+        Self {
+            color_srgb: [112, 65, 44],
+            strength: 0.0,
+        }
+    }
 }
 
 /// Hair refinement controls (`RemoveWhiteHair` & `HairGloss` inside semantic hair mask).
@@ -771,7 +941,7 @@ impl Default for BlemishRemovalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default)]
 pub struct FrequencySeparationConfig {
-    /// Low-frequency skin tone & shading smoothing strength (`[0.0, 1.0]`).
+    /// Skin chroma and fine-detail smoothing strength, with base shading preserved (`[0.0, 1.0]`).
     pub skin_evenness: f32,
     /// Separate CIE Lab `a*/b*` chroma blotch smoothing (`[0.0, 1.0]`, preserves luminance pores).
     pub chroma_evenness: f32,
@@ -789,6 +959,30 @@ impl Default for FrequencySeparationConfig {
             texture_preserve: 0.85,
             radius_ratio: 0.012,
         }
+    }
+}
+
+/// Creamy / dewy skin texture finish controls (applied inside semantic skin mask).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default)]
+pub struct SkinFinishConfig {
+    /// Mid-frequency shading softening for dewy/hydrated skin smoothing (`[0.0, 1.0]`).
+    /// Smooths uneven skin transitions while preserving strong facial edges and fine pores.
+    pub mid_tone_smooth: f32,
+    /// Creamy subsurface-like soft-focus glow inside skin (`[0.0, 1.0]`).
+    /// Adds velvety diffusion and lifts harsh micro-shadows without hazing eyes, lashes, or hair.
+    pub creamy_glow: f32,
+    /// Specular luster control on lit skin planes (`[-1.0, +1.0]`).
+    /// Positive values add hydrated dewy sheen with highlight shoulder protection;
+    /// negative values suppress oily shine into a matte-velvet finish.
+    pub dewy_luster: f32,
+}
+
+impl SkinFinishConfig {
+    pub fn is_noop(&self) -> bool {
+        self.mid_tone_smooth <= 1e-4
+            && self.creamy_glow <= 1e-4
+            && self.dewy_luster.abs() <= 1e-4
     }
 }
 
@@ -1135,6 +1329,9 @@ impl SubjectPortraitRecipe {
             (r.frequency_separation.chroma_evenness * s).clamp(0.0, 1.0);
         r.auto_blemish_removal.strength =
             (r.auto_blemish_removal.strength * s).clamp(0.0, 1.0);
+        r.skin_finish.mid_tone_smooth = (r.skin_finish.mid_tone_smooth * s).clamp(0.0, 1.0);
+        r.skin_finish.creamy_glow = (r.skin_finish.creamy_glow * s).clamp(0.0, 1.0);
+        r.skin_finish.dewy_luster = (r.skin_finish.dewy_luster * s).clamp(-1.0, 1.0);
         r.skin_unify.strength = (r.skin_unify.strength * s).clamp(0.0, 1.0);
         r.eye_brighten = (r.eye_brighten * s).clamp(0.0, 1.0);
         r.eye_detail.sclera_whiten = (r.eye_detail.sclera_whiten * s).clamp(0.0, 1.0);
@@ -1210,6 +1407,44 @@ where
         0.002,
         0.05,
     )?;
+    check(
+        &format!("{prefix}.skin_finish.mid_tone_smooth"),
+        r.skin_finish.mid_tone_smooth,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.skin_finish.creamy_glow"),
+        r.skin_finish.creamy_glow,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.skin_finish.dewy_luster"),
+        r.skin_finish.dewy_luster,
+        -1.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.gray_hair_removal.strength"),
+        r.gray_hair_removal.strength,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.gray_hair_removal.threshold"),
+        r.gray_hair_removal.threshold,
+        0.0,
+        1.0,
+    )?;
+    check(
+        &format!("{prefix}.hair_recolor.strength"),
+        r.hair_recolor.strength,
+        0.0,
+        1.0,
+    )?;
+    check(&format!("{prefix}.hair_shine"), r.hair_shine, -1.0, 1.0)?;
+    check(&format!("{prefix}.hair_texture"), r.hair_texture, -1.0, 1.0)?;
     check(
         &format!("{prefix}.skin_unify.strength"),
         r.skin_unify.strength,
@@ -1506,6 +1741,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hair_defaults_and_limits() {
+        let mut recipe: Recipe = serde_json::from_str(r#"{"retouch":{"eye_brighten":0.2}}"#).unwrap();
+        assert!(!recipe.retouch.hair_active());
+        recipe.retouch.hair_shine = -1.0;
+        recipe.retouch.hair_texture = 1.0;
+        recipe.validate().unwrap();
+        assert!(recipe.retouch.hair_active());
+        for field in ["hair_texture", "hair_shine"] {
+            let bad: Recipe = serde_json::from_value(serde_json::json!({"retouch":{(field):1.1}})).unwrap();
+            assert!(bad.validate().is_err());
+        }
+        recipe.retouch.gray_hair_removal.threshold = f32::NAN;
+        assert!(recipe.validate().is_err());
+        recipe.retouch.gray_hair_removal = GrayHairRemoval::default();
+        recipe.retouch.hair_recolor.strength = -0.1;
+        assert!(recipe.validate().is_err());
+        assert!(serde_json::from_str::<Recipe>(r#"{"retouch":{"hair_recolor":{"color_srgb":[256,0,0]}}}"#).is_err());
+    }
+
+    #[test]
     fn default_recipe_validates_and_generates_schema() {
         let recipe = Recipe::default();
         recipe.validate().unwrap();
@@ -1568,5 +1823,31 @@ mod tests {
         parsed.validate().unwrap();
         assert!(parsed.portrait.protect_features);
         assert!(parsed.portrait.subjects.is_empty());
+    }
+
+    #[test]
+    fn skin_finish_defaults_and_limits() {
+        let mut recipe: Recipe = serde_json::from_str(r#"{"retouch":{"eye_brighten":0.1}}"#).unwrap();
+        assert!(recipe.retouch.skin_finish.is_noop());
+        recipe.retouch.skin_finish.mid_tone_smooth = 0.6;
+        recipe.retouch.skin_finish.creamy_glow = 0.45;
+        recipe.retouch.skin_finish.dewy_luster = -0.5;
+        assert!(!recipe.retouch.skin_finish.is_noop());
+        recipe.validate().unwrap();
+
+        for (field, val) in [
+            ("mid_tone_smooth", -0.1),
+            ("mid_tone_smooth", 1.1),
+            ("creamy_glow", -0.1),
+            ("creamy_glow", 1.1),
+            ("dewy_luster", -1.1),
+            ("dewy_luster", 1.1),
+        ] {
+            let bad: Recipe = serde_json::from_value(serde_json::json!({
+                "retouch": { "skin_finish": { (field): val } }
+            }))
+            .unwrap();
+            assert!(bad.validate().is_err(), "expected {field}={val} to fail validation");
+        }
     }
 }

@@ -66,6 +66,9 @@ pub enum ModelTask {
     FaceLandmarks,
     BodyPose,
     BlemishInpainting,
+    ColorMatchLut,
+    SegFormerFaceParsing,
+    HairMatting,
 }
 
 /// Per-model local availability and integrity report.
@@ -122,7 +125,7 @@ impl ModelRegistry {
         }
     }
 
-    /// Recommended MVP model catalog (~54MB total).
+    /// Supported model contracts. Model weights are supplied separately.
     pub fn recommended_catalog() -> Vec<ModelSpec> {
         vec![
             ModelSpec {
@@ -174,6 +177,32 @@ impl ModelRegistry {
                 contract_note:
                     "Input: [1,3,640,640] letterboxed RGB in [0,1]; Output: [1,56,8400] COCO-17 multi-person skeletons"
                         .into(),
+            },
+            ModelSpec {
+                id: "adalut-color-match".into(),
+                task: ModelTask::ColorMatchLut,
+                filename: "adalut_color_match_256.onnx".into(),
+                input_size: (256, 256),
+                sha256: None,
+                contract_note:
+                    "Neural Color Match / AdaLUT / Style-Transfer: Input 2x[1,3,256,256] or [1,6,256,256]; Output 3D LUT [1,3,N,N,N], basis weights [1,K], or stylized RGB [1,3,H,W]"
+                        .into(),
+            },
+            ModelSpec {
+                id: "segformer-b2-face-parsing".into(),
+                task: ModelTask::SegFormerFaceParsing,
+                filename: "segformer_b2.onnx".into(),
+                input_size: (512, 512),
+                sha256: None,
+                contract_note: "ImageNet RGB [1,3,512,512] -> [1,19,H,W] face logits (yakhyo label order, hair=17)".into(),
+            },
+            ModelSpec {
+                id: "vitmatte-b-composition-1k".into(),
+                task: ModelTask::HairMatting,
+                filename: "vitmatte_b_512.onnx".into(),
+                input_size: (512, 512),
+                sha256: None,
+                contract_note: "NCHW [1,4,512,512] RGB in [-1,1] + trimap 0/128/255 divided by 255 -> [1,1,512,512] alpha".into(),
             },
         ]
     }
@@ -281,7 +310,7 @@ pub fn verify_model_sha256(path: &Path, expected: Option<&str>) -> Result<()> {
 
 /// Select the strongest available [`VisionProvider`].
 ///
-/// When compiled with `--features onnx` and at least one of BiSeNet or FaceMesh exists
+/// When compiled with `--features onnx` and a face parser or FaceMesh exists
 /// under `registry`, initializes [`OnnxVisionProvider`]. Otherwise transparently falls
 /// back to [`HeuristicVisionProvider`].
 pub fn create_best_vision_provider(registry: &ModelRegistry) -> Arc<dyn VisionProvider> {
@@ -343,7 +372,7 @@ pub mod runtime {
 
     static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
-    fn shared_ort_env() -> Result<&'static Environment> {
+    pub(crate) fn shared_ort_env() -> Result<&'static Environment> {
         if let Some(env) = ORT_ENV.get() {
             return Ok(env);
         }
@@ -367,64 +396,59 @@ pub mod runtime {
         input: InputShapeSpec,
     }
 
-    /// Production ONNX Runtime vision provider chaining Stage 0 BlazeFace face detection,
-    /// Stage 1 BiSeNet 19-class face parsing (full-frame or per-face ROI), and
-    /// Stage 2 MediaPipe FaceMesh 468-landmark detection.
+    /// Production ONNX Runtime vision provider chaining Stage 0 BlazeFace / YOLOv8-Pose detection,
+    /// Stage 1 SegFormer-B2 or BiSeNet 19-class face parsing (full-frame or per-face ROI) + optional ViTMatte,
+    /// and Stage 2 MediaPipe FaceMesh 468-landmark detection.
     pub struct OnnxVisionProvider {
         detector: Option<LoadedModel>,
-        bisenet: Option<LoadedModel>,
+        parser: Option<LoadedModel>,
+        segformer: bool,
+        matte: Option<LoadedModel>,
         facemesh: Option<LoadedModel>,
         pose: Option<LoadedModel>,
         fallback: HeuristicVisionProvider,
     }
 
     impl OnnxVisionProvider {
-        /// Load any available BlazeFace / BiSeNet / FaceMesh / YOLOv8-Pose models from `registry`.
-        /// Returns `Ok(None)` if no model file exists on disk.
+        /// SegFormer-B2 and BiSeNet share a label order and preprocessing contract.
+        /// Avoid loading both sets of weights. A bad optional model must not
+        /// disable the other providers, or bypass digest verification.
         pub fn try_from_registry(registry: &ModelRegistry) -> Result<Option<Self>> {
-            let detector = match registry.find_task(ModelTask::FaceDetection) {
-                Some(spec) if registry.is_available(spec) => {
-                    let path = registry.resolve_path(spec);
-                    verify_model_sha256(&path, spec.sha256.as_deref())?;
-                    Some(load_session(&path, spec.input_size, TensorLayout::Nchw, registry.provider)?)
-                }
-                _ => None,
+            let load = |task, layout| -> Result<Option<LoadedModel>> {
+                let Some(spec) = registry.find_task(task).filter(|s| registry.is_available(s)) else {
+                    return Ok(None);
+                };
+                let path = registry.resolve_path(spec);
+                verify_model_sha256(&path, spec.sha256.as_deref())?;
+                load_session(&path, spec.input_size, layout, registry.provider).map(Some)
             };
-
-            let bisenet = match registry.find_task(ModelTask::FaceParsing) {
-                Some(spec) if registry.is_available(spec) => {
-                    let path = registry.resolve_path(spec);
-                    verify_model_sha256(&path, spec.sha256.as_deref())?;
-                    Some(load_session(&path, spec.input_size, TensorLayout::Nchw, registry.provider)?)
+            let optional = |task| match load(task, TensorLayout::Nchw) {
+                Ok(model) => model,
+                Err(err) => {
+                    tracing::warn!(?task, error = %err, "skipping unavailable optional vision model");
+                    None
                 }
-                _ => None,
             };
-
-            let facemesh = match registry.find_task(ModelTask::FaceLandmarks) {
-                Some(spec) if registry.is_available(spec) => {
-                    let path = registry.resolve_path(spec);
-                    verify_model_sha256(&path, spec.sha256.as_deref())?;
-                    Some(load_session(&path, spec.input_size, TensorLayout::Nhwc, registry.provider)?)
-                }
-                _ => None,
+            let detector = optional(ModelTask::FaceDetection);
+            let (parser, segformer) = match optional(ModelTask::SegFormerFaceParsing) {
+                Some(model) => (Some(model), true),
+                None => (load(ModelTask::FaceParsing, TensorLayout::Nchw)?, false),
             };
-
-            let pose = match registry.find_task(ModelTask::BodyPose) {
-                Some(spec) if registry.is_available(spec) => {
-                    let path = registry.resolve_path(spec);
-                    verify_model_sha256(&path, spec.sha256.as_deref())?;
-                    Some(load_session(&path, spec.input_size, TensorLayout::Nchw, registry.provider)?)
-                }
-                _ => None,
-            };
-
-            if detector.is_none() && bisenet.is_none() && facemesh.is_none() && pose.is_none() {
+            let facemesh = load(ModelTask::FaceLandmarks, TensorLayout::Nhwc)?;
+            let pose = optional(ModelTask::BodyPose);
+            if detector.is_none() && parser.is_none() && facemesh.is_none() && pose.is_none() {
                 return Ok(None);
             }
-
+            let matte = if parser.is_some() {
+                optional(ModelTask::HairMatting)
+            } else {
+                None
+            };
             Ok(Some(Self {
                 detector,
-                bisenet,
+                parser,
+                segformer,
+                matte,
                 facemesh,
                 pose,
                 fallback: HeuristicVisionProvider,
@@ -453,7 +477,9 @@ pub mod runtime {
             }
             Ok(Self {
                 detector: None,
-                bisenet,
+                parser: bisenet,
+                segformer: false,
+                matte: None,
                 facemesh,
                 pose: None,
                 fallback: HeuristicVisionProvider,
@@ -545,7 +571,7 @@ pub mod runtime {
             }
         }
 
-        fn run_bisenet(
+        fn run_face_parser(
             model: &LoadedModel,
             proxy: &LinearImage,
         ) -> Result<crate::bisenet::BiSeNetMasks> {
@@ -559,37 +585,51 @@ pub mod runtime {
                 }
             };
             let array = ndarray::Array4::from_shape_vec(shape, buf)
-                .map_err(|e| LuminarsError::Vision(format!("BiSeNet tensor shape error: {e}")))?;
+                .map_err(|e| LuminarsError::Vision(format!("face parser tensor shape error: {e}")))?;
 
             let mut guard = model
                 .session
                 .lock()
-                .map_err(|_| LuminarsError::Vision("BiSeNet session mutex poisoned".into()))?;
+                .map_err(|_| LuminarsError::Vision("face parser session mutex poisoned".into()))?;
             let input_val = TensorRef::from_array_view(array.view())
-                .map_err(|e| LuminarsError::Vision(format!("BiSeNet TensorRef error: {e}")))?;
+                .map_err(|e| LuminarsError::Vision(format!("face parser TensorRef error: {e}")))?;
             let outputs = guard
                 .run(ort::inputs![input_val])
-                .map_err(|e| LuminarsError::Vision(format!("BiSeNet inference failed: {e}")))?;
+                .map_err(|e| LuminarsError::Vision(format!("face parser inference failed: {e}")))?;
 
             let (out_shape, out_data) = outputs[0]
                 .try_extract_tensor::<f32>()
-                .map_err(|e| LuminarsError::Vision(format!("BiSeNet output extract failed: {e}")))?;
+                .map_err(|e| LuminarsError::Vision(format!("face parser output extract failed: {e}")))?;
 
             let dims: Vec<usize> = out_shape.iter().map(|&d| d.max(0) as usize).collect();
-            if dims.len() != 4 {
+            if dims.len() != 4 || dims[0] != 1 || out_data.iter().any(|v| !v.is_finite()) {
                 return Err(LuminarsError::Vision(format!(
-                    "expected 4D BiSeNet output logits, got shape {dims:?}"
+                    "expected 4D face parser output logits, got shape {dims:?}"
                 )));
             }
 
             // Detect NCHW [1, C, H, W] vs NHWC [1, H, W, C]
-            let (classes, out_h, out_w, out_layout) = if dims[1] <= 32 && dims[2] >= 4 && dims[3] >= 4 {
+            let (classes, out_h, out_w, out_layout) = if matches!(dims[1], 2 | 19) || (!matches!(dims[3], 2 | 19) && dims[1] <= 32) {
                 (dims[1], dims[2] as u32, dims[3] as u32, TensorLayout::Nchw)
             } else {
                 (dims[3], dims[1] as u32, dims[2] as u32, TensorLayout::Nhwc)
             };
 
             postprocess_bisenet(out_data, classes, out_w, out_h, out_layout, proxy)
+        }
+
+        fn run_matte(model: &LoadedModel, edge: usize, data: Vec<f32>) -> Result<Vec<f32>> {
+            let err = |e: String| LuminarsError::Vision(format!("ViTMatte-B: {e}"));
+            let array = ndarray::Array4::from_shape_vec([1, 4, edge, edge], data)
+                .map_err(|e| err(e.to_string()))?;
+            let input = TensorRef::from_array_view(array.view()).map_err(|e| err(e.to_string()))?;
+            let mut session = model.session.lock().map_err(|_| err("session poisoned".into()))?;
+            let outputs = session.run(ort::inputs![input]).map_err(|e| err(e.to_string()))?;
+            let (shape, alpha) = outputs[0].try_extract_tensor::<f32>().map_err(|e| err(e.to_string()))?;
+            if !shape.iter().copied().eq([1, 1, edge as i64, edge as i64]) {
+                return Err(err(format!("invalid alpha shape {shape:?}")));
+            }
+            Ok(alpha.to_vec())
         }
 
         fn run_facemesh(
@@ -661,7 +701,15 @@ pub mod runtime {
 
     impl VisionProvider for OnnxVisionProvider {
         fn name(&self) -> &'static str {
-            match (&self.detector, &self.bisenet, &self.facemesh) {
+            if self.segformer {
+                return match (&self.detector, &self.facemesh) {
+                    (Some(_), Some(_)) => "onnx-blazeface+segformer-b2+facemesh",
+                    (None, Some(_)) => "onnx-segformer-b2+facemesh",
+                    (Some(_), None) => "onnx-blazeface+segformer-b2",
+                    (None, None) => "onnx-segformer-b2",
+                };
+            }
+            match (&self.detector, &self.parser, &self.facemesh) {
                 (Some(_), Some(_), Some(_)) => "onnx-blazeface+bisenet+facemesh",
                 (None, Some(_), Some(_)) => "onnx-bisenet+facemesh",
                 (Some(_), Some(_), None) => "onnx-blazeface+bisenet",
@@ -669,8 +717,40 @@ pub mod runtime {
                 (None, Some(_), None) => "onnx-bisenet",
                 (None, None, Some(_)) => "onnx-facemesh",
                 (Some(_), None, None) => "onnx-blazeface",
-                (None, None, None) => "onnx-empty",
+                (None, None, None) => {
+                    if self.pose.is_some() {
+                        "onnx-yolov8-pose"
+                    } else {
+                        "onnx-empty"
+                    }
+                }
             }
+        }
+
+        fn refine_hair(
+            &self,
+            image: &LinearImage,
+            analysis: &VisionAnalysis,
+        ) -> Result<Option<VisionAnalysis>> {
+            let (Some(model), Some(mask)) = (&self.matte, &analysis.hair_mask) else {
+                return Ok(None);
+            };
+            if model.input.width != model.input.height || model.input.layout != TensorLayout::Nchw {
+                return Err(LuminarsError::Vision("expected square NCHW ViTMatte input".into()));
+            }
+            let edge = model.input.width as usize;
+            let mut ran = false;
+            let alpha = crate::matting::refine(image, mask, edge, |input| {
+                ran = true;
+                Self::run_matte(model, edge, input)
+            })?;
+            if !ran {
+                return Ok(None);
+            }
+            let mut refined = analysis.clone();
+            refined.hair_mask = Some(alpha);
+            refined.backend_name.push_str("+vitmatte-b");
+            Ok(Some(refined))
         }
 
         fn analyze_proxy(&self, proxy: &LinearImage) -> Result<VisionAnalysis> {
@@ -681,7 +761,7 @@ pub mod runtime {
             };
 
             // Stage 0b: Multi-person COCO-17 body pose detection (runs early so tiny full-body
-            // faces missed by 128x128 BlazeFace can still seed ROI BiSeNet & FaceMesh!)
+            // faces missed by 128x128 BlazeFace can still seed ROI parsing & FaceMesh!)
             let bodies = match &self.pose {
                 Some(pose_model) => Self::run_pose(pose_model, proxy)?,
                 None => Vec::new(),
@@ -698,21 +778,22 @@ pub mod runtime {
                 }
             }
 
-            // Determine whether to run per-face ROI BiSeNet (multi-person or full-body small face)
-            let use_roi_bisenet = !detected_boxes.is_empty()
+            // Determine whether to run per-face ROI face parsing (multi-person or full-body small face)
+            let use_roi_parser = !detected_boxes.is_empty()
                 && (detected_boxes.len() > 1
                     || detected_boxes[0].bbox.width * detected_boxes[0].bbox.height < 0.14);
 
-            // Stage 1: Semantic face parsing via BiSeNet (ROI-composited or full-frame)
+            // Stage 1: Semantic face parsing via SegFormer/BiSeNet (ROI-composited or full-frame)
             let (skin_mask, eye_mask, teeth_mask, lip_mask, hair_mask, coarse_face_bbox) =
-                if let Some(bisenet) = &self.bisenet {
-                    if use_roi_bisenet {
+                if let Some(parser) = &self.parser {
+                    if use_roi_parser {
                         // Seed body skin from heuristic provider so arms/legs on full-body shots remain covered
                         let mut full_skin = self.fallback.analyze_proxy(proxy)?.skin_mask;
                         let mut full_eye = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
                         let mut full_teeth = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
                         let mut full_lip = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
                         let mut full_hair = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
+                        let mut any_hair = false;
 
                         // Keep small faces large enough for the parser to resolve the eyes.
                         for det in &detected_boxes {
@@ -722,29 +803,32 @@ pub mod runtime {
                                 continue;
                             }
                             let crop = proxy.extract_region(rx as i32, ry as i32, rw, rh)?;
-                            let parsed = Self::run_bisenet(bisenet, &crop)?;
+                            let parsed = Self::run_face_parser(parser, &crop)?;
                             paste_mask_into(&mut full_skin, &parsed.skin_mask, rx, ry, true);
                             paste_mask_into(&mut full_eye, &parsed.eye_mask, rx, ry, false);
                             paste_mask_into(&mut full_teeth, &parsed.teeth_mask, rx, ry, false);
                             paste_mask_into(&mut full_lip, &parsed.lip_mask, rx, ry, false);
-                            paste_mask_into(&mut full_hair, &parsed.hair_mask, rx, ry, false);
+                            if let Some(ref hm) = parsed.hair_mask {
+                                paste_mask_into(&mut full_hair, hm, rx, ry, false);
+                                any_hair = true;
+                            }
                         }
                         (
                             full_skin,
                             Some(full_eye),
                             Some(full_teeth),
                             Some(full_lip),
-                            Some(full_hair),
+                            any_hair.then_some(full_hair),
                             Some(detected_boxes[0].bbox),
                         )
                     } else {
-                        let parsed = Self::run_bisenet(bisenet, proxy)?;
+                        let parsed = Self::run_face_parser(parser, proxy)?;
                         (
                             parsed.skin_mask,
                             Some(parsed.eye_mask),
                             Some(parsed.teeth_mask),
                             Some(parsed.lip_mask),
-                            Some(parsed.hair_mask),
+                            parsed.hair_mask,
                             parsed.face_bbox,
                         )
                     }
@@ -896,10 +980,10 @@ pub mod runtime {
             Ok(VisionAnalysis {
                 backend_name: self.name().to_string(),
                 skin_mask,
+                hair_mask,
                 eye_mask,
                 teeth_mask,
                 lip_mask,
-                hair_mask,
                 blemish_mask: Some(blemish_mask),
                 blemish_count,
                 faces,
@@ -1160,7 +1244,7 @@ pub mod runtime {
             let d1 = shape[1];
             let d2 = shape[2];
             let d3 = shape[3];
-            if d1 == 3 {
+            if d1 == 3 || (d1 == 4 && d3 != 3) {
                 let h = if d2 > 0 { d2 as u32 } else { fallback_size.1 };
                 let w = if d3 > 0 { d3 as u32 } else { fallback_size.0 };
                 return InputShapeSpec {
@@ -1169,7 +1253,7 @@ pub mod runtime {
                     layout: TensorLayout::Nchw,
                 };
             }
-            if d3 == 3 {
+            if d3 == 3 || d3 == 4 {
                 let h = if d1 > 0 { d1 as u32 } else { fallback_size.1 };
                 let w = if d2 > 0 { d2 as u32 } else { fallback_size.0 };
                 return InputShapeSpec {
@@ -1213,7 +1297,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("luminars_reg_{}", std::process::id()));
         let reg = ModelRegistry::with_dir(&tmp, ExecutionProvider::Cpu);
         let report = reg.inspect_status("heuristic-lab-ycbcr-v1");
-        assert_eq!(report.models.len(), 5);
+        assert_eq!(report.models.len(), 8);
         assert!(report.models.iter().all(|m| !m.exists));
     }
 }

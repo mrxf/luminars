@@ -3,9 +3,11 @@ pub mod cpu;
 pub mod curve;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod hair;
 pub mod light_field;
 pub mod makeup;
 pub mod preview;
+mod portrait;
 pub mod tiling;
 pub mod warp;
 

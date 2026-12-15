@@ -9,6 +9,7 @@ Cargo.lock
 .DS_Store
 .idea/
 .vscode/
+# Locally installed ONNX weights & runtime state
 .luminars/
 docs/rea/
 examples/portrait_backlit_raw.json

@@ -35,9 +35,9 @@ struct ColorUniforms {
     height: u32,
 
     grading_balance: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    lut_skin_protect: f32,
+    calib_shadow_tint: f32,
+    has_calibration: u32,
 
     lut_domain_min: vec4<f32>,
     lut_domain_max: vec4<f32>,
@@ -49,6 +49,11 @@ struct ColorUniforms {
     cg_shadows: vec4<f32>,
     cg_midtones: vec4<f32>,
     cg_highlights: vec4<f32>,
+
+    // Camera Primary Calibration 3x3 matrix rows (neutral-preserving)
+    calib_row0: vec4<f32>,
+    calib_row1: vec4<f32>,
+    calib_row2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: ColorUniforms;
@@ -258,16 +263,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 1. Exposure + White Balance in linear light
     var rgb = max(px.rgb * params.exposure_mult * vec3<f32>(params.wb_r, params.wb_g, params.wb_b), vec3<f32>(0.0));
 
+    // 1b. Camera Primary Calibration (3x3 neutral-preserving matrix + shadow tint)
+    if (params.has_calibration != 0u) {
+        rgb = max(
+            vec3<f32>(
+                dot(params.calib_row0.rgb, rgb),
+                dot(params.calib_row1.rgb, rgb),
+                dot(params.calib_row2.rgb, rgb),
+            ),
+            vec3<f32>(0.0),
+        );
+        if (abs(params.calib_shadow_tint) > 1e-4) {
+            let y_cal = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let sw_t = pow(1.0 - clamp(y_cal / 0.30, 0.0, 1.0), 2.0);
+            rgb = max(
+                vec3<f32>(
+                    rgb.r * (1.0 + params.calib_shadow_tint * 0.07 * sw_t),
+                    rgb.g * (1.0 - params.calib_shadow_tint * 0.14 * sw_t),
+                    rgb.b * (1.0 + params.calib_shadow_tint * 0.07 * sw_t),
+                ),
+                vec3<f32>(0.0),
+            );
+        }
+    }
+
     // 2. Smooth Highlights / Shadows / Whites / Blacks
     if (abs(params.highlights) > 1e-4 || abs(params.shadows) > 1e-4 || abs(params.whites) > 1e-4 || abs(params.blacks) > 1e-4) {
         let y = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let shadow_w = pow(1.0 - clamp(y / 0.25, 0.0, 1.0), 2.0);
-        let high_w = pow(clamp((y - 0.35) / 0.65, 0.0, 1.0), 2.0);
+        let shadow_w = pow(1.0 - clamp(y / 0.28, 0.0, 1.0), 2.0);
+        let high_w = smoothstep(0.24, 1.05, y);
         let black_w = pow(1.0 - clamp(y / 0.14, 0.0, 1.0), 2.0);
         let white_w = pow(clamp((y - 0.65) / 0.35, 0.0, 1.0), 2.0);
 
-        let tone_ev = params.shadows * 0.9 * shadow_w
-            + params.highlights * 0.8 * high_w
+        let tone_ev = params.shadows * 1.25 * shadow_w
+            + params.highlights * 1.45 * high_w
             + params.blacks * 0.7 * black_w
             + params.whites * 0.65 * white_w;
         rgb = rgb * exp2(tone_ev);
@@ -336,7 +365,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var hsl = rgb_to_hsl(srgb);
         hsl.x = hsl.x + params.skin_hue_shift * sw;
         hsl.y = clamp(hsl.y * (1.0 + params.skin_saturation * 0.5 * sw), 0.0, 1.0);
-        hsl.z = clamp(hsl.z + params.skin_luminance * 0.18 * sw, 0.0, 1.0);
+        var lum_gate: f32 = 1.0;
+        if (params.skin_luminance > 0.0) {
+            lum_gate = smoothstep(0.06, 0.32, hsl.z) * (1.0 - smoothstep(0.64, 0.86, hsl.z));
+        }
+        hsl.z = clamp(hsl.z + params.skin_luminance * 0.22 * sw * lum_gate, 0.0, 1.0);
         srgb = hsl_to_rgb(hsl);
     }
 
@@ -357,10 +390,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
-    // 11. Optional 3D LUT trilinear interpolation
+    // 11. Optional 3D LUT trilinear interpolation (with optional skin chroma protection)
     if (params.lut_size >= 2u && params.lut_strength > 1e-4) {
         let mapped = sample_lut_3d(srgb);
-        srgb = mix(srgb, mapped, params.lut_strength);
+        let prot = clamp(sw * params.lut_skin_protect, 0.0, 1.0);
+        if (prot > 1e-4) {
+            let base_l = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let map_l = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let t_luma = params.lut_strength * (1.0 - 0.35 * prot);
+            let t_chroma = params.lut_strength * (1.0 - 0.85 * prot);
+            let target_l = mix(base_l, map_l, t_luma);
+            let base_c = srgb - vec3<f32>(base_l);
+            let map_c = mapped - vec3<f32>(map_l);
+            srgb = clamp(vec3<f32>(target_l) + mix(base_c, map_c, t_chroma), vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            srgb = mix(srgb, mapped, params.lut_strength);
+        }
     }
 
     dst_pixels[idx] = vec4<f32>(

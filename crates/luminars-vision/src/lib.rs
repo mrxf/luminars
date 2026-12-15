@@ -1,7 +1,11 @@
 pub mod analyzer;
 pub mod bisenet;
 pub mod blazeface;
+pub mod color_match;
 pub mod facemesh;
+mod hair;
+#[cfg(any(feature = "onnx", test))]
+mod matting;
 pub mod mask_ops;
 pub mod onnx;
 pub mod portrait;
@@ -16,6 +20,10 @@ pub use bisenet::{
 pub use blazeface::{
     BLAZEFACE_INPUT_SIZE, BLAZEFACE_NUM_ANCHORS, BlazeFaceDetection, LetterboxInfo,
     generate_blazeface_anchors, postprocess_blazeface, preprocess_blazeface,
+};
+pub use color_match::{
+    ColorMatchConfig, ColorMatchMode, ColorMatchOutput, ColorStyleSummary,
+    distill_lut_from_image_pair, match_color_style, summarize_color_style,
 };
 pub use facemesh::{
     FACEMESH_NUM_LANDMARKS, FaceMeshNorm, FaceRoiCrop, landmark_idx, postprocess_facemesh,

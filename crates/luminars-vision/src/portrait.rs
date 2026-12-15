@@ -236,20 +236,35 @@ impl PortraitAnalysis {
             });
         }
 
+        let aligned_hair: Option<MaskBuffer> = vision.hair_mask.as_ref().and_then(|hair| {
+            if hair.width == w && hair.height == h {
+                Some(hair.clone())
+            } else {
+                hair.resize_bilinear(w, h).ok()
+            }
+        });
+
         // Global feature protection mask: union of eyes + teeth + lips + hair
         let mut global_protect: Option<MaskBuffer> = None;
         for m in [
             vision.eye_mask.as_ref(),
             vision.teeth_mask.as_ref(),
             vision.lip_mask.as_ref(),
-            vision.hair_mask.as_ref(),
+            aligned_hair.as_ref(),
         ]
         .into_iter()
         .flatten()
         {
+            let aligned: std::borrow::Cow<'_, MaskBuffer> = if m.width == w && m.height == h {
+                std::borrow::Cow::Borrowed(m)
+            } else if let Ok(resized) = m.resize_bilinear(w, h) {
+                std::borrow::Cow::Owned(resized)
+            } else {
+                continue;
+            };
             global_protect = Some(match global_protect {
-                Some(acc) => union_masks(&acc, m),
-                None => m.clone(),
+                Some(acc) => union_masks(&acc, &aligned),
+                None => aligned.into_owned(),
             });
         }
         if let Some(prot) = global_protect.as_ref() {
@@ -355,7 +370,7 @@ impl PortraitAnalysis {
                     version: 1,
                 });
             }
-            if let Some(ref hair) = vision.hair_mask {
+            if let Some(ref hair) = aligned_hair {
                 masks.register(MaskRecord {
                     id: format!("subject:{sid}:hair"),
                     kind: MaskKind::Hair,

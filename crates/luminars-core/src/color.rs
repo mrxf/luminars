@@ -190,6 +190,65 @@ pub fn white_balance_gains(temp_offset: f32, tint: f32) -> [f32; 3] {
     [r / y, g / y, b / y]
 }
 
+/// Convert linear Rec.709 RGB to Björn Ottosson's **OkLab** perceptual color space
+/// (`L` in `[0, 1]`, `a`/`b` roughly `[-0.4, 0.4]`).
+///
+/// OkLab avoids CIE Lab's blue-to-purple hue curvature, making it ideal for 3D optimal
+/// transport color matching and filmic gamut blending.
+#[inline]
+pub fn linear_rgb_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
+    let r = rgb[0].max(0.0);
+    let g = rgb[1].max(0.0);
+    let b = rgb[2].max(0.0);
+
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+/// Convert **OkLab** back to linear Rec.709 RGB (clamped to `[0, +inf)`).
+#[inline]
+pub fn oklab_to_linear_rgb(lab: [f32; 3]) -> [f32; 3] {
+    let l_ = (lab[0] + 0.396_337_78 * lab[1] + 0.215_803_76 * lab[2]).max(0.0);
+    let m_ = (lab[0] - 0.105_561_346 * lab[1] - 0.063_854_17 * lab[2]).max(0.0);
+    let s_ = (lab[0] - 0.089_484_18 * lab[1] - 1.291_485_5 * lab[2]).max(0.0);
+
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+
+    [
+        (4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s).max(0.0),
+        (-1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s).max(0.0),
+        (-0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s).max(0.0),
+    ]
+}
+
+#[inline]
+pub fn srgb_to_oklab(srgb: [f32; 3]) -> [f32; 3] {
+    linear_rgb_to_oklab([
+        srgb_to_linear(srgb[0]),
+        srgb_to_linear(srgb[1]),
+        srgb_to_linear(srgb[2]),
+    ])
+}
+
+#[inline]
+pub fn oklab_to_srgb(lab: [f32; 3]) -> [f32; 3] {
+    let lin = oklab_to_linear_rgb(lab);
+    [
+        linear_to_srgb(lin[0]),
+        linear_to_srgb(lin[1]),
+        linear_to_srgb(lin[2]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +285,26 @@ mod tests {
                 assert!(
                     (rgb[i] - back[i]).abs() < 1e-3,
                     "Lab roundtrip mismatch for {rgb:?}: got {back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oklab_roundtrip() {
+        let samples = [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.72, 0.48, 0.34],
+            [0.12, 0.45, 0.68],
+            [0.85, 0.20, 0.30],
+        ];
+        for s in samples {
+            let back = oklab_to_srgb(srgb_to_oklab(s));
+            for c in 0..3 {
+                assert!(
+                    (s[c] - back[c]).abs() < 1e-4,
+                    "oklab roundtrip failed for {s:?}: got {back:?}"
                 );
             }
         }

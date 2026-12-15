@@ -21,6 +21,7 @@ luminars-service = { path = "crates/luminars-service" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
+flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "webp"] }
 ndarray = "0.17"
 ort = "2.0.0-rc.15"
