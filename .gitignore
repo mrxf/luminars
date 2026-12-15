@@ -9,3 +9,8 @@ Cargo.lock
 .DS_Store
 .idea/
 .vscode/
+.luminars/
+docs/rea/
+examples/portrait_backlit_raw.json
+portrait-retouch/
+test-artifacts/

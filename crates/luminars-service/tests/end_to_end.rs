@@ -50,7 +50,12 @@ fn end_to_end_inspect_apply_cache_and_batch() {
     let src = tmp.join("portrait.png");
     create_synthetic_portrait(&src);
 
-    let engine = LuminarsEngine::with_defaults();
+    // This fixture is a solid color circle. Its coverage assertion exercises
+    // the color-based detector, independent of any installed face models.
+    let engine = LuminarsEngine::with_model_registry(luminars_vision::ModelRegistry::with_dir(
+        tmp.join("empty-models"),
+        luminars_vision::ExecutionProvider::Cpu,
+    ));
 
     // 1. Inspect image & verify skin Lab stats are detected
     let report = engine.inspect_image(&src).unwrap();

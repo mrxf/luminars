@@ -148,8 +148,10 @@ impl RenderBackend for CpuBackend {
                     &patch,
                     tile.src_x,
                     tile.src_y,
-                    Some((radii.mask_gf_radius, 2e-3)),
-                )?;
+                    None,
+                )?
+                .map(|m| refine_skin_mask(&m, &patch, radii.mask_gf_radius))
+                .transpose()?;
                 let blemish_patch = extract_upsampled_mask_for_tile(
                     input.analysis.and_then(|a| a.blemish_mask.as_ref()),
                     img.width,
@@ -222,7 +224,7 @@ impl RenderBackend for CpuBackend {
             dst
         } else {
             let skin_mask = match protected_global_skin.as_ref() {
-                Some(m) => Some(guided_filter_upsample(m, img, 0.015, 2e-3)?),
+                Some(m) => Some(upsample_skin_mask(m, img, radii.mask_gf_radius)?),
                 None => None,
             };
             let blemish_mask = match input.analysis.and_then(|a| a.blemish_mask.as_ref()) {
@@ -279,14 +281,14 @@ impl RenderBackend for CpuBackend {
             && input.recipe.retouch.skin_unify.strength > 1e-4
             && let Some(ref global_skin) = protected_global_skin
         {
-            let full_skin = guided_filter_upsample(global_skin, &frame, 0.015, 2e-3)?;
+            let full_skin = upsample_skin_mask(global_skin, &frame, radii.mask_gf_radius)?;
             let ref_lab = if let Some(ref ref_sid) = input.recipe.retouch.skin_unify.reference_subject
                 && let Some(analysis) = input.analysis
             {
                 let pa = PortraitAnalysis::from_vision_analysis("render", analysis);
                 pa.masks
                     .effective_skin_mask(Some(ref_sid), 1.0)
-                    .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                    .map(|m| upsample_skin_mask(&m, &frame, radii.mask_gf_radius))
                     .transpose()?
                     .and_then(|rm| estimate_robust_skin_lab(&frame, &rm))
             } else {
@@ -322,7 +324,7 @@ impl RenderBackend for CpuBackend {
                 let subj_skin = pa
                     .masks
                     .effective_skin_mask(Some(&subj.subject_id), prot_strength)
-                    .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                    .map(|m| upsample_skin_mask(&m, &frame, radii.mask_gf_radius))
                     .transpose()?;
                 let subj_blemish = pa
                     .masks
@@ -383,7 +385,7 @@ impl RenderBackend for CpuBackend {
                     let ref_lab = if let Some(ref ref_sid) = subj_retouch.skin_unify.reference_subject {
                         pa.masks
                             .effective_skin_mask(Some(ref_sid), 1.0)
-                            .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                            .map(|m| upsample_skin_mask(&m, &frame, radii.mask_gf_radius))
                             .transpose()?
                             .and_then(|rm| estimate_robust_skin_lab(&frame, &rm))
                     } else {
@@ -465,7 +467,7 @@ impl RenderBackend for CpuBackend {
                             let s_skin = pa
                                 .masks
                                 .effective_skin_mask(Some(&sid), prot)
-                                .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                                .map(|m| upsample_skin_mask(&m, &frame, radii.mask_gf_radius))
                                 .transpose()?;
                             let s_eye = pa
                                 .masks
@@ -490,7 +492,7 @@ impl RenderBackend for CpuBackend {
                                         0.0
                                     },
                                 )
-                                .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                                .map(|m| upsample_skin_mask(&m, &frame, radii.mask_gf_radius))
                                 .transpose()?;
                             lf.accumulate_face_sculpt(
                                 &frame,
@@ -507,7 +509,7 @@ impl RenderBackend for CpuBackend {
                     let body_skin = if has_collarbone {
                         protected_global_skin
                             .as_ref()
-                            .map(|m| guided_filter_upsample(m, &frame, 0.015, 2e-3))
+                            .map(|m| upsample_skin_mask(m, &frame, radii.mask_gf_radius))
                             .transpose()?
                     } else {
                         None
@@ -539,7 +541,7 @@ impl RenderBackend for CpuBackend {
                 if has_double_chin {
                     let global_skin_m = protected_global_skin
                         .as_ref()
-                        .map(|m| guided_filter_upsample(m, &frame, 0.015, 2e-3))
+                        .map(|m| upsample_skin_mask(m, &frame, radii.mask_gf_radius))
                         .transpose()?;
                     for face in &analysis.faces {
                         let sid = face.stable_subject_id();
@@ -569,7 +571,7 @@ impl RenderBackend for CpuBackend {
             if !input.recipe.makeup.is_noop() {
                 let skin_m = protected_global_skin
                     .as_ref()
-                    .map(|m| guided_filter_upsample(m, &frame, 0.015, 2e-3))
+                    .map(|m| upsample_skin_mask(m, &frame, radii.mask_gf_radius))
                     .transpose()?;
                 let eye_m = analysis
                     .eye_mask
@@ -620,7 +622,7 @@ impl RenderBackend for CpuBackend {
                     let skin_m = pa
                         .masks
                         .effective_skin_mask(Some(&subj.subject_id), prot_strength)
-                        .map(|m| guided_filter_upsample(&m, &frame, 0.015, 2e-3))
+                        .map(|m| upsample_skin_mask(&m, &frame, radii.mask_gf_radius))
                         .transpose()?;
                     let eye_m = pa
                         .masks
@@ -721,6 +723,37 @@ pub(crate) struct PatchMasks<'a> {
     pub eye: Option<&'a MaskBuffer>,
     pub teeth: Option<&'a MaskBuffer>,
     pub lip: Option<&'a MaskBuffer>,
+}
+
+fn upsample_skin_mask(coarse: &MaskBuffer, target: &LinearImage, radius: usize) -> Result<MaskBuffer> {
+    if coarse.width == target.width && coarse.height == target.height {
+        return refine_skin_mask(coarse, target, radius);
+    }
+    let mask = coarse.resize_bilinear(target.width, target.height)?;
+    refine_skin_mask(&mask, target, radius)
+}
+
+/// RAW shadows have very little linear contrast. Use perceptual luminance
+/// to align the mask, then limit spill on dark, excluded features. Avoid a
+/// hard cut along approximate landmark ellipses on otherwise continuous skin.
+fn refine_skin_mask(mask: &MaskBuffer, target: &LinearImage, radius: usize) -> Result<MaskBuffer> {
+    let mut guide = target.to_luma_mask();
+    for y in &mut guide.data {
+        *y = y.max(0.0).sqrt();
+    }
+    let mut refined = guided_filter(&guide, mask, radius, 2e-3)?;
+    let surround = box_filter(
+        &guide.data,
+        target.width as usize,
+        target.height as usize,
+        radius,
+    );
+    for (i, value) in refined.data.iter_mut().enumerate() {
+        let deficit = (surround[i] - guide.data[i]) / surround[i].max(0.04);
+        let excluded = 1.0 - smoothstep(0.0, 0.5, mask.data[i]);
+        *value *= 1.0 - excluded * smoothstep(0.06, 0.30, deficit);
+    }
+    Ok(refined)
 }
 
 fn extract_upsampled_mask_for_tile(
@@ -919,10 +952,11 @@ pub fn apply_color_pipeline(
                     let mut hsl = rgb_to_hsl([sr, sg, sb]);
                     hsl[0] = (hsl[0] + color.skin_tone.hue_shift * sw).rem_euclid(360.0);
                     hsl[1] = (hsl[1] * (1.0 + color.skin_tone.saturation * 0.5 * sw)).clamp(0.0, 1.0);
-                    // Roll off positive skin luminance lift in bright highlights so sunlit
-                    // rim-light patches never blow out into harsh white glare ("泛光").
+                    // Confine positive lift to midtones. A soft mask can still
+                    // cover eyelashes, deep creases and sunlit rim highlights.
                     let lum_gate = if color.skin_tone.luminance > 0.0 {
-                        1.0 - smoothstep(0.64, 0.86, hsl[2])
+                        smoothstep(0.06, 0.32, hsl[2])
+                            * (1.0 - smoothstep(0.64, 0.86, hsl[2]))
                     } else {
                         1.0
                     };
@@ -1444,6 +1478,13 @@ fn apply_frequency_separation_params(
                 let ret_g = (base_g + mid_b_g * mid_keep + hi_g * tex_preserve).max(0.0);
                 let ret_b = (base_b + mid_b_b * mid_keep + hi_b * tex_preserve).max(0.0);
 
+                // A large relative luminance jump is usually a structural edge
+                // (lash, brow, hair or rim light), even inside a soft skin mask.
+                // Limit cross-edge mixing without suppressing fine skin texture.
+                let y = guidance.data[idx];
+                let base_y = linear_luma([base_r, base_g, base_b]);
+                let contrast = (y - base_y).abs() / (y + base_y + 0.02);
+                let sw = sw * (1.0 - smoothstep(0.08, 0.35, contrast));
                 [
                     orig[0] + (ret_r - orig[0]) * sw,
                     orig[1] + (ret_g - orig[1]) * sw,
@@ -2134,6 +2175,74 @@ fn apply_contrast(v: f32, k: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadowed_eye_survives_mask_upsampling_and_retouch_across_tile_boundary() {
+        let mut img = LinearImage::new(128, 96).unwrap();
+        img.pixels.fill([0.12, 0.08, 0.06, 1.0]);
+        let mut skin = MaskBuffer::filled(64, 48, 1.0).unwrap();
+        // A small dark feature straddles the seam at x=64. The feature
+        // is missing from the parser's eye class but excluded by landmarks.
+        for y in 23..25 {
+            for x in 29..35 {
+                skin.data[y * 64 + x] = 0.0;
+            }
+        }
+        for x in 59..69 {
+            img.pixels[48 * 128 + x] = [0.022, 0.015, 0.012, 1.0];
+        }
+        let analysis = luminars_vision::VisionAnalysis {
+            backend_name: "test".into(),
+            skin_mask: skin,
+            eye_mask: None,
+            teeth_mask: None,
+            lip_mask: None,
+            hair_mask: None,
+            blemish_mask: None,
+            blemish_count: 0,
+            faces: Vec::new(),
+            bodies: Vec::new(),
+        };
+        let mut recipe = Recipe::default();
+        recipe.color.skin_tone.luminance = 0.34;
+        recipe.retouch.frequency_separation.skin_evenness = 0.56;
+        recipe.retouch.frequency_separation.chroma_evenness = 0.65;
+        recipe.retouch.skin_unify.enabled = true;
+        recipe.retouch.skin_unify.strength = 0.72;
+        recipe.retouch.skin_unify.luma_unify = 0.78;
+        for max_tile_size in [64, 2048] {
+            let out = CpuBackend
+                .render(&RenderInput {
+                    image: &img,
+                    recipe: &recipe,
+                    analysis: Some(&analysis),
+                    lut: None,
+                    options: crate::RenderOptions { max_tile_size },
+                })
+                .unwrap();
+            for x in [63, 64] {
+                let i = 48 * 128 + x;
+                assert!((out.pixels[i][1] - img.pixels[i][1]).abs() < 0.001);
+            }
+            assert!(out.pixels[24 * 128 + 64][1] > 0.10, "skin lift must remain active");
+        }
+    }
+
+    #[test]
+    fn smoothing_keeps_dark_edges_when_skin_detection_is_imperfect() {
+        let mut img = LinearImage::new(48, 48).unwrap();
+        img.pixels.fill([0.30, 0.22, 0.16, 1.0]);
+        let skin = MaskBuffer::filled(48, 48, 1.0).unwrap();
+        let lash = 24 * 48 + 24;
+        let bump = 12 * 48 + 12;
+        img.pixels[lash] = [0.022, 0.016, 0.01, 1.0];
+        img.pixels[bump] = [0.28, 0.20, 0.14, 1.0];
+        let mut retouch = RetouchPipeline::default();
+        retouch.frequency_separation.skin_evenness = 0.8;
+        let out = apply_frequency_separation_params(&img, &retouch, Some(&skin), None, 6).unwrap();
+        assert_eq!(out.pixels[lash], img.pixels[lash]);
+        assert!(out.pixels[bump][1] > img.pixels[bump][1] + 0.001);
+    }
 
     #[test]
     fn identity_recipe_preserves_image() {

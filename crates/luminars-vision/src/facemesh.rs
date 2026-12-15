@@ -21,6 +21,8 @@ pub mod landmark_idx {
     pub const NOSE_TIP: usize = 1;
     pub const FOREHEAD: usize = 10;
     pub const CHIN: usize = 152;
+    pub const MOUTH_LEFT: usize = 61;
+    pub const MOUTH_RIGHT: usize = 291;
     pub const LEFT_EYE_OUTER: usize = 33;
     pub const LEFT_EYE_INNER: usize = 133;
     pub const RIGHT_EYE_INNER: usize = 362;
@@ -259,6 +261,8 @@ pub fn postprocess_facemesh(
         NamedAnchor { name: "cheek_right".into(), position: pts[landmark_idx::CHEEK_RIGHT] },
         NamedAnchor { name: "jaw_left".into(), position: pts[landmark_idx::JAW_LEFT] },
         NamedAnchor { name: "jaw_right".into(), position: pts[landmark_idx::JAW_RIGHT] },
+        NamedAnchor { name: "mouth_left".into(), position: pts[landmark_idx::MOUTH_LEFT] },
+        NamedAnchor { name: "mouth_right".into(), position: pts[landmark_idx::MOUTH_RIGHT] },
         NamedAnchor { name: "chin".into(), position: chin },
         NamedAnchor { name: "forehead".into(), position: forehead },
     ];
@@ -303,6 +307,8 @@ mod tests {
         };
         set_pt(&mut raw, landmark_idx::FOREHEAD, 96.0, 32.0);
         set_pt(&mut raw, landmark_idx::CHIN, 96.0, 160.0);
+        set_pt(&mut raw, landmark_idx::MOUTH_LEFT, 70.0, 128.0);
+        set_pt(&mut raw, landmark_idx::MOUTH_RIGHT, 122.0, 134.0);
         set_pt(&mut raw, landmark_idx::LEFT_EYE_OUTER, 58.0, 76.0);
         set_pt(&mut raw, landmark_idx::LEFT_EYE_INNER, 78.0, 76.0);
         set_pt(&mut raw, landmark_idx::RIGHT_EYE_INNER, 114.0, 76.0);
@@ -329,7 +335,9 @@ mod tests {
         let pose = face.pose_deg.unwrap();
         assert!(pose[0].abs() < 1.0, "expected ~0 yaw, got {}", pose[0]);
         assert!(pose[2].abs() < 1.0, "expected ~0 roll, got {}", pose[2]);
-        assert_eq!(face.anchors.len(), 11);
+        let mouth = |name: &str| face.anchors.iter().find(|a| a.name == name).unwrap().position;
+        assert!(mouth("mouth_left").x < mouth("mouth_right").x);
+        assert!(mouth("mouth_left").y < mouth("mouth_right").y);
 
         let nose = face.anchors.iter().find(|a| a.name == "nose_tip").unwrap();
         assert!((nose.position.x - 0.5).abs() < 1e-3);

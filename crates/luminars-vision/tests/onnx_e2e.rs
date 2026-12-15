@@ -236,7 +236,7 @@ fn real_ort_bisenet_and_facemesh_pipeline() {
 
     let face = &analysis.faces[0];
     assert!(face.confidence > 0.95);
-    assert_eq!(face.anchors.len(), 11);
+    assert_eq!(face.anchors.len(), 13);
     assert!(face.pose_deg.is_some());
 
     let max_skin = analysis.skin_mask.data.iter().copied().fold(0.0f32, f32::max);

@@ -689,7 +689,7 @@ pub mod runtime {
 
             if detected_boxes.is_empty() && !bodies.is_empty() {
                 for body in &bodies {
-                    if let Some(bbox) = face_bbox_from_body_pose(body) {
+                    if let Some(bbox) = face_bbox_from_body_pose(body, proxy.width, proxy.height) {
                         detected_boxes.push(BlazeFaceDetection {
                             confidence: body.confidence,
                             bbox,
@@ -714,9 +714,10 @@ pub mod runtime {
                         let mut full_lip = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
                         let mut full_hair = MaskBuffer::filled(proxy.width, proxy.height, 0.0)?;
 
+                        // Keep small faces large enough for the parser to resolve the eyes.
                         for det in &detected_boxes {
                             let (rx, ry, rw, rh) =
-                                expanded_face_roi_px(det.bbox, proxy.width, proxy.height, 2.4);
+                                expanded_face_roi_px(det.bbox, proxy.width, proxy.height, 1.8);
                             if rw < 16 || rh < 16 {
                                 continue;
                             }
@@ -853,9 +854,7 @@ pub mod runtime {
             };
             let (mut blemish_mask, blemish_count) = detect_blemish_candidates(proxy, &blemish_skin);
 
-            // Hard landmark-based eye/mouth guard on BOTH skin_mask and blemish_mask so tiny
-            // full-body pupils and lips can never be smoothed or inpainted even when BiSeNet
-            // misses an 8px eye on a small face.
+            // Back up the parser with landmark guards on small faces.
             let mut skin_mask = skin_mask;
             for face in &faces {
                 let fw = face.bbox.width.max(0.02);
@@ -876,17 +875,22 @@ pub mod runtime {
                 let nose_r = find("nose_right_wing", [cx + fw * 0.11, y0 + fh * 0.57]);
                 let nostril_l = [0.5 * (nose_l[0] + nose_tip[0]), nose_tip[1] + fh * 0.035];
                 let nostril_r = [0.5 * (nose_r[0] + nose_tip[0]), nose_tip[1] + fh * 0.035];
-                let mouth = [cx, y0 + fh * 0.74];
-                zero_mask_ellipse(&mut skin_mask, eye_l, fw * 0.14, fh * 0.08);
-                zero_mask_ellipse(&mut skin_mask, eye_r, fw * 0.14, fh * 0.08);
-                zero_mask_ellipse(&mut skin_mask, nostril_l, fw * 0.065, fh * 0.045);
-                zero_mask_ellipse(&mut skin_mask, nostril_r, fw * 0.065, fh * 0.045);
-                zero_mask_ellipse(&mut skin_mask, mouth, fw * 0.20, fh * 0.08);
-                zero_mask_ellipse(&mut blemish_mask, eye_l, fw * 0.16, fh * 0.10);
-                zero_mask_ellipse(&mut blemish_mask, eye_r, fw * 0.16, fh * 0.10);
-                zero_mask_ellipse(&mut blemish_mask, nostril_l, fw * 0.08, fh * 0.055);
-                zero_mask_ellipse(&mut blemish_mask, nostril_r, fw * 0.08, fh * 0.055);
-                zero_mask_ellipse(&mut blemish_mask, mouth, fw * 0.22, fh * 0.10);
+                let mouth_l = find("mouth_left", [cx - fw * 0.18, y0 + fh * 0.74]);
+                let mouth_r = find("mouth_right", [cx + fw * 0.18, y0 + fh * 0.74]);
+                let mouth = [
+                    (mouth_l[0] + mouth_r[0]) * 0.5,
+                    (mouth_l[1] + mouth_r[1]) * 0.5,
+                ];
+                protect_ellipse(&mut skin_mask, eye_l, fw * 0.14, fh * 0.08);
+                protect_ellipse(&mut skin_mask, eye_r, fw * 0.14, fh * 0.08);
+                protect_ellipse(&mut skin_mask, nostril_l, fw * 0.065, fh * 0.045);
+                protect_ellipse(&mut skin_mask, nostril_r, fw * 0.065, fh * 0.045);
+                protect_ellipse(&mut skin_mask, mouth, fw * 0.20, fh * 0.08);
+                protect_ellipse(&mut blemish_mask, eye_l, fw * 0.16, fh * 0.10);
+                protect_ellipse(&mut blemish_mask, eye_r, fw * 0.16, fh * 0.10);
+                protect_ellipse(&mut blemish_mask, nostril_l, fw * 0.08, fh * 0.055);
+                protect_ellipse(&mut blemish_mask, nostril_r, fw * 0.08, fh * 0.055);
+                protect_ellipse(&mut blemish_mask, mouth, fw * 0.22, fh * 0.10);
             }
 
             Ok(VisionAnalysis {
@@ -904,7 +908,7 @@ pub mod runtime {
         }
     }
 
-    fn zero_mask_ellipse(mask: &mut MaskBuffer, center: [f32; 2], rx: f32, ry: f32) {
+    fn protect_ellipse(mask: &mut MaskBuffer, center: [f32; 2], rx: f32, ry: f32) {
         let w = mask.width as usize;
         let h = mask.height as usize;
         let wf = mask.width as f32;
@@ -917,14 +921,14 @@ pub mod runtime {
             let dy = ((y as f32 + 0.5) / hf - center[1]) / ry.max(1e-4);
             for x in x0..x1 {
                 let dx = ((x as f32 + 0.5) / wf - center[0]) / rx.max(1e-4);
-                if dx * dx + dy * dy <= 1.0 {
-                    mask.data[y * w + x] = 0.0;
-                }
+                // Keep a fully protected core with a soft transition onto skin.
+                let t = ((dx * dx + dy * dy - 0.55) / 0.45).clamp(0.0, 1.0);
+                mask.data[y * w + x] *= t * t * (3.0 - 2.0 * t);
             }
         }
     }
 
-    fn face_bbox_from_body_pose(body: &BodyPose) -> Option<NormalizedRect> {
+    fn face_bbox_from_body_pose(body: &BodyPose, img_w: u32, img_h: u32) -> Option<NormalizedRect> {
         use luminars_core::coco_kp;
         let nose = body.kp(coco_kp::NOSE, 0.35)?;
         let mut pts = vec![nose];
@@ -951,20 +955,65 @@ pub mod runtime {
             min_y = min_y.min(*y);
             max_y = max_y.max(*y);
         }
-        let span_x = (max_x - min_x).max(0.03);
-        let side = (span_x * 1.35).max((max_y - min_y) * 2.2);
+        // COCO positions are normalized independently on each axis. Estimate the
+        // head size in pixels so a portrait frame doesn't stretch a square crop.
+        let w = img_w as f32;
+        let h = img_h as f32;
+        let eye_span = match (body.kp(coco_kp::LEFT_EYE, 0.35), body.kp(coco_kp::RIGHT_EYE, 0.35)) {
+            (Some(l), Some(r)) => ((l[0] - r[0]) * w).hypot((l[1] - r[1]) * h),
+            _ => 0.0,
+        };
+        let side = ((max_x - min_x) * w * 1.10)
+            .max((max_y - min_y) * h * 2.2)
+            .max(eye_span * 2.5)
+            .max(0.03 * w.min(h));
         let cx = (min_x + max_x) * 0.5;
-        let cy = nose[1] + side * 0.04;
-        let x0 = (cx - side * 0.5).clamp(0.0, 1.0);
-        let y0 = (cy - side * 0.55).clamp(0.0, 1.0);
-        let x1 = (cx + side * 0.5).clamp(0.0, 1.0);
-        let y1 = (cy + side * 0.55).clamp(0.0, 1.0);
+        let cy = nose[1] - 0.08 * side / h;
+        let x0 = (cx - side * 0.5 / w).clamp(0.0, 1.0);
+        let y0 = (cy - side * 0.55 / h).clamp(0.0, 1.0);
+        let x1 = (cx + side * 0.5 / w).clamp(0.0, 1.0);
+        let y1 = (cy + side * 0.55 / h).clamp(0.0, 1.0);
         Some(NormalizedRect {
             x: x0,
             y: y0,
             width: (x1 - x0).max(0.02),
             height: (y1 - y0).max(0.02),
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn pose_face_crop_is_independent_of_frame_aspect_ratio() {
+        use luminars_core::BodyKeypoint;
+        let crop = |w: u32, h: u32, ears: bool| {
+            let mut body = BodyPose {
+                index: 0,
+                confidence: 0.99,
+                bbox: NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 },
+                keypoints: Vec::new(),
+            };
+            // Identical head in pixel coordinates, centered in different frames.
+            for (dx, dy) in [(0., 0.), (20., -18.), (-20., -18.), (45., 0.), (-45., 0.)] {
+                body.keypoints.push(BodyKeypoint {
+                    x: 0.5 + dx / w as f32,
+                    y: 0.5 + dy / h as f32,
+                    confidence: 1.0,
+                });
+            }
+            if !ears {
+                body.keypoints.truncate(3);
+            }
+            let rect = face_bbox_from_body_pose(&body, w, h).unwrap();
+            [rect.width * w as f32, rect.height * h as f32, (rect.y - 0.5) * h as f32]
+        };
+        for ears in [true, false] {
+            let portrait = crop(320, 512, ears);
+            let landscape = crop(512, 320, ears);
+            assert!((90.0..110.0).contains(&portrait[0]));
+            for (a, b) in portrait.into_iter().zip(landscape) {
+                assert!((a - b).abs() < 1e-3, "{portrait:?} vs {landscape:?}");
+            }
+        }
     }
 
     fn expanded_face_roi_px(
