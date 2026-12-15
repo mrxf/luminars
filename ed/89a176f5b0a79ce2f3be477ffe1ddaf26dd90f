@@ -1,0 +1,24 @@
+.gitignore
+  h_8f297825d1fe21 12-16
+crates/luminars-render/src/cpu.rs
+  h_8f297825d1fe21 151-154,227,284,291,327,388,470,495,512,544,574,625,728-758,955-956,958-959,1481-1487,2179-2246
+crates/luminars-service/tests/end_to_end.rs
+  h_8f297825d1fe21 53-58
+crates/luminars-vision/src/facemesh.rs
+  h_8f297825d1fe21 24-25,264-265,310-311,338-340
+crates/luminars-vision/src/onnx.rs
+  h_8f297825d1fe21 692,717,720,857,878-893,911,924-926,931,958-969,971-975,984-1018
+crates/luminars-vision/tests/onnx_e2e.rs
+  h_8f297825d1fe21 239
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.1",
+  "base_commit_sha": "ed89a176f5b0a79ce2f3be477ffe1ddaf26dd90f",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
