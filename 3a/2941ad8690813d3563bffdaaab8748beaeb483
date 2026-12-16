@@ -1,0 +1,14 @@
+crates/luminars-service/src/engine.rs
+  h_8f297825d1fe21 7-9,392-403,406-409,411-416,419,443-444,646-647,656-659,724-786
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.2",
+  "base_commit_sha": "3a2941ad8690813d3563bffdaaab8748beaeb483",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
