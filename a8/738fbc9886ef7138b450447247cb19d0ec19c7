@@ -1,0 +1,14 @@
+crates/luminars-core/src/raw.rs
+  h_8f297825d1fe21 13-14,49-51,54-191,193,217-560,564-1062,1121,1133-1141,1151-1152,1160-1161,1169-1170,1194-1195,1197,1199,1209-1212,1218-1220,1222,1228-1231,1233,1239-1241,1243,1249-1252,1254,1268-1272,1332-1473
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.2",
+  "base_commit_sha": "a8738fbc9886ef7138b450447247cb19d0ec19c7",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
