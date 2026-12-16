@@ -29,7 +29,7 @@ pub use facemesh::{
     FACEMESH_NUM_LANDMARKS, FaceMeshNorm, FaceRoiCrop, landmark_idx, postprocess_facemesh,
     preprocess_facemesh,
 };
-pub use mask_ops::{box_filter, guided_filter, guided_filter_upsample};
+pub use mask_ops::{GuidedGuidanceStats, box_filter, guided_filter, guided_filter_upsample};
 #[cfg(feature = "onnx")]
 pub use onnx::OnnxVisionProvider;
 pub use onnx::{

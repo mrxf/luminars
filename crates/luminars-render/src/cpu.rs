@@ -35,8 +35,8 @@ use luminars_core::{
     RetouchPipeline, SkinUnifyConfig,
 };
 use luminars_vision::{
-    MaskKind, PortraitAnalysis, box_filter, guided_filter, guided_filter_upsample, subtract_mask,
-    union_masks,
+    GuidedGuidanceStats, MaskKind, PortraitAnalysis, box_filter, guided_filter,
+    guided_filter_upsample, subtract_mask, union_masks,
 };
 use rayon::prelude::*;
 
@@ -113,8 +113,53 @@ impl RenderBackend for CpuBackend {
         let radii = PatchRadii::from_short_edge(img.short_edge(), input.recipe);
         let baked_curve = BakedToneCurve::from_recipe(&input.recipe.color.tone_curve);
 
-        let needs_tiling = img.width > input.options.max_tile_size
-            || img.height > input.options.max_tile_size;
+        let need_blemish_mask = input.recipe.retouch.auto_blemish_removal.enabled
+            && input.recipe.retouch.auto_blemish_removal.strength > 1e-4
+            && input.recipe.retouch.auto_blemish_removal.threshold < 1.0;
+        let need_patch_skin = need_blemish_mask
+            || input.recipe.color.vibrance.abs() > 1e-4
+            || input.recipe.color.skin_tone.hue_shift.abs() > 1e-4
+            || input.recipe.color.skin_tone.saturation.abs() > 1e-4
+            || input.recipe.color.skin_tone.luminance.abs() > 1e-4
+            || (input.lut.is_some()
+                && input.recipe.color.lut_strength > 1e-4
+                && input.recipe.color.lut_skin_protect > 1e-4)
+            || input.recipe.retouch.frequency_separation.skin_evenness > 1e-4
+            || input.recipe.retouch.frequency_separation.chroma_evenness > 1e-4
+            || !input.recipe.retouch.skin_finish.is_noop();
+        let need_eye_mask = input.recipe.retouch.eye_brighten > 1e-4
+            || !input.recipe.retouch.eye_detail.is_noop();
+        let need_teeth_mask = input.recipe.retouch.teeth_whiten > 1e-4;
+        let need_lip_mask = !input.recipe.retouch.lip_retouch.is_noop() || need_teeth_mask;
+
+        // Fast single-pass path when no spatial neighborhood filters, masks, or geometry transforms run
+        // (e.g. direct scenic film stock rendering). Produces bit-identical pixels in one memory pass.
+        if input.analysis.is_none()
+            && input.recipe.detail.is_noop()
+            && !input.recipe.retouch.hair_active()
+            && input.recipe.geometry.is_noop()
+        {
+            return apply_color_and_effects_fused(
+                img,
+                &input.recipe.color,
+                &input.recipe.effects,
+                input.lut,
+                &baked_curve,
+            );
+        }
+
+        let has_spatial_patch_ops = (input.analysis.is_some()
+            && (need_patch_skin
+                || need_blemish_mask
+                || need_eye_mask
+                || need_teeth_mask
+                || need_lip_mask))
+            || !input.recipe.detail.is_noop()
+            || input.recipe.retouch.hair_active();
+
+        let needs_tiling = has_spatial_patch_ops
+            && (img.width > input.options.max_tile_size
+                || img.height > input.options.max_tile_size);
 
         // Build feature-protected global skin mask when portrait.protect_features is enabled
         let protected_global_skin: Option<MaskBuffer> = input.analysis.map(|a| {
@@ -151,11 +196,6 @@ impl RenderBackend for CpuBackend {
             }
         });
 
-        let need_eye_mask = input.recipe.retouch.eye_brighten > 1e-4
-            || !input.recipe.retouch.eye_detail.is_noop();
-        let need_teeth_mask = input.recipe.retouch.teeth_whiten > 1e-4;
-        let need_lip_mask = !input.recipe.retouch.lip_retouch.is_noop() || need_teeth_mask;
-
         let mut frame = if needs_tiling {
             let mut halo = radii.required_halo(input.recipe);
             if input.recipe.retouch.hair_active() {
@@ -166,24 +206,32 @@ impl RenderBackend for CpuBackend {
 
             for tile in tiles {
                 let patch = img.extract_region(tile.src_x, tile.src_y, tile.src_w, tile.src_h)?;
-                let skin_patch = extract_upsampled_mask_for_tile(
-                    protected_global_skin.as_ref(),
-                    img.width,
-                    img.height,
-                    &patch,
-                    tile.src_x,
-                    tile.src_y,
-                    None,
-                )?;
-                let blemish_patch = extract_upsampled_mask_for_tile(
-                    input.analysis.and_then(|a| a.blemish_mask.as_ref()),
-                    img.width,
-                    img.height,
-                    &patch,
-                    tile.src_x,
-                    tile.src_y,
-                    None,
-                )?;
+                let skin_patch = if need_patch_skin {
+                    extract_upsampled_mask_for_tile(
+                        protected_global_skin.as_ref(),
+                        img.width,
+                        img.height,
+                        &patch,
+                        tile.src_x,
+                        tile.src_y,
+                        None,
+                    )?
+                } else {
+                    None
+                };
+                let blemish_patch = if need_blemish_mask {
+                    extract_upsampled_mask_for_tile(
+                        input.analysis.and_then(|a| a.blemish_mask.as_ref()),
+                        img.width,
+                        img.height,
+                        &patch,
+                        tile.src_x,
+                        tile.src_y,
+                        None,
+                    )?
+                } else {
+                    None
+                };
                 let eye_patch = if need_eye_mask {
                     extract_upsampled_mask_for_tile(
                         input.analysis.and_then(|a| a.eye_mask.as_ref()),
@@ -248,17 +296,25 @@ impl RenderBackend for CpuBackend {
             }
             dst
         } else {
-            let skin_mask = match protected_global_skin.as_ref() {
-                Some(m) => Some(if m.width == img.width && m.height == img.height {
-                    m.clone()
-                } else {
-                    m.resize_bilinear(img.width, img.height)?
-                }),
-                None => None,
+            let skin_mask = if need_patch_skin {
+                match protected_global_skin.as_ref() {
+                    Some(m) => Some(if m.width == img.width && m.height == img.height {
+                        m.clone()
+                    } else {
+                        m.resize_bilinear(img.width, img.height)?
+                    }),
+                    None => None,
+                }
+            } else {
+                None
             };
-            let blemish_mask = match input.analysis.and_then(|a| a.blemish_mask.as_ref()) {
-                Some(m) => Some(m.resize_bilinear(img.width, img.height)?),
-                None => None,
+            let blemish_mask = if need_blemish_mask {
+                match input.analysis.and_then(|a| a.blemish_mask.as_ref()) {
+                    Some(m) => Some(m.resize_bilinear(img.width, img.height)?),
+                    None => None,
+                }
+            } else {
+                None
             };
             let eye_mask = if need_eye_mask {
                 match input.analysis.and_then(|a| a.eye_mask.as_ref()) {
@@ -311,6 +367,7 @@ impl RenderBackend for CpuBackend {
         if input.recipe.retouch.skin_unify.enabled
             && input.recipe.retouch.skin_unify.strength > 1e-4
             && let Some(ref global_skin) = protected_global_skin
+            && global_skin.data.iter().any(|&v| v > 1e-4)
         {
             let full_skin = upsample_skin_mask(global_skin, &frame, radii.mask_gf_radius)?;
             let ref_lab = if let Some(ref ref_sid) = input.recipe.retouch.skin_unify.reference_subject
@@ -758,7 +815,7 @@ impl RenderBackend for CpuBackend {
 
         // Stage 5: Post-Crop Effects (Vignette & Deterministic Film Grain)
         if !input.recipe.effects.is_noop() {
-            frame = apply_effects(&frame, &input.recipe.effects)?;
+            apply_effects_in_place(&mut frame, &input.recipe.effects);
         }
 
         Ok(frame)
@@ -786,9 +843,9 @@ fn upsample_skin_mask(coarse: &MaskBuffer, target: &LinearImage, radius: usize) 
 /// hard cut along approximate landmark ellipses on otherwise continuous skin.
 fn refine_skin_mask(mask: &MaskBuffer, target: &LinearImage, radius: usize) -> Result<MaskBuffer> {
     let mut guide = target.to_luma_mask();
-    for y in &mut guide.data {
+    guide.data.par_iter_mut().for_each(|y| {
         *y = y.max(0.0).sqrt();
-    }
+    });
     let mut refined = guided_filter(&guide, mask, radius, 2e-3)?;
     let surround = box_filter(
         &guide.data,
@@ -796,11 +853,15 @@ fn refine_skin_mask(mask: &MaskBuffer, target: &LinearImage, radius: usize) -> R
         target.height as usize,
         radius,
     );
-    for (i, value) in refined.data.iter_mut().enumerate() {
-        let deficit = (surround[i] - guide.data[i]) / surround[i].max(0.04);
-        let excluded = 1.0 - smoothstep(0.0, 0.5, mask.data[i]);
-        *value *= 1.0 - excluded * smoothstep(0.06, 0.30, deficit);
-    }
+    refined
+        .data
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, value)| {
+            let deficit = (surround[i] - guide.data[i]) / surround[i].max(0.04);
+            let excluded = 1.0 - smoothstep(0.0, 0.5, mask.data[i]);
+            *value *= 1.0 - excluded * smoothstep(0.06, 0.30, deficit);
+        });
     Ok(refined)
 }
 
@@ -818,14 +879,15 @@ fn extract_upsampled_mask_for_tile(
     };
     let sx = mask.width as f32 / full_w as f32;
     let sy = mask.height as f32 / full_h as f32;
-    let mut data = Vec::with_capacity((patch.width as usize) * (patch.height as usize));
-    for dy in 0..patch.height as i32 {
-        let fy = ((src_y + dy) as f32 + 0.5) * sy - 0.5;
-        for dx in 0..patch.width as i32 {
-            let fx = ((src_x + dx) as f32 + 0.5) * sx - 0.5;
-            data.push(mask.sample_bilinear(fx, fy));
+    let pw = patch.width as usize;
+    let mut data = vec![0.0f32; pw * (patch.height as usize)];
+    data.par_chunks_mut(pw).enumerate().for_each(|(dy, out_row)| {
+        let fy = ((src_y + dy as i32) as f32 + 0.5) * sy - 0.5;
+        for (dx, dst) in out_row.iter_mut().enumerate() {
+            let fx = ((src_x + dx as i32) as f32 + 0.5) * sx - 0.5;
+            *dst = mask.sample_bilinear(fx, fy);
         }
-    }
+    });
     let upsampled = MaskBuffer {
         width: patch.width,
         height: patch.height,
@@ -849,11 +911,19 @@ pub(crate) fn render_patch(
     baked_curve: &BakedToneCurve,
     radii: PatchRadii,
 ) -> Result<LinearImage> {
-    let skin_masks = masks
+    let active_skin_mask = masks
         .skin
+        .filter(|m| m.data.iter().any(|&v| v > 1e-4));
+    let skin_masks = active_skin_mask
         .map(|m| protected_skin_masks(src, m, radii.mask_gf_radius))
         .transpose()?;
-    let skin_ref = skin_masks.as_ref().map(|m| &m.skin);
+    let skin_ref = skin_masks
+        .as_ref()
+        .map(|m| &m.skin)
+        .filter(|m| m.data.iter().any(|&v| v > 1e-4));
+    let has_any_skin = skin_masks
+        .as_ref()
+        .is_some_and(|m| m.skin.data.iter().any(|&v| v > 1e-4) || m.lit.data.iter().any(|&v| v > 1e-4));
     let healed = heal_spots(
         src,
         skin_ref,
@@ -873,7 +943,8 @@ pub(crate) fn render_patch(
     // Stage 2: Edge-preserving Frequency Separation, Creamy/Dewy Skin Finish & Lab Chroma Evenness
     let fs = &recipe.retouch.frequency_separation;
     let sf = &recipe.retouch.skin_finish;
-    if (fs.skin_evenness > 1e-4 || !sf.is_noop())
+    if has_any_skin
+        && (fs.skin_evenness > 1e-4 || !sf.is_noop())
         && let Some(skin_m) = skin_masks.as_ref()
     {
         img = apply_frequency_separation(&img, &recipe.retouch, skin_m, radii.fs_radius)?;
@@ -897,6 +968,232 @@ pub(crate) fn render_patch(
     Ok(img)
 }
 
+#[derive(Clone, Copy)]
+struct PrecomputedColorParams {
+    exp_mult: f32,
+    wb: [f32; 3],
+    has_tone: bool,
+    has_hsl: bool,
+    has_skin_adjust: bool,
+    has_grading: bool,
+    has_calibration: bool,
+    calib_mat: [[f32; 3]; 3],
+    calib_shadow_tint: f32,
+}
+
+impl PrecomputedColorParams {
+    fn new(color: &ColorPipeline) -> Self {
+        Self {
+            exp_mult: 2.0f32.powf(color.exposure),
+            wb: white_balance_gains(color.temp_offset, color.tint),
+            has_tone: color.highlights.abs() > 1e-4
+                || color.shadows.abs() > 1e-4
+                || color.whites.abs() > 1e-4
+                || color.blacks.abs() > 1e-4,
+            has_hsl: !color.hsl.is_noop(),
+            has_skin_adjust: color.skin_tone.hue_shift.abs() > 1e-4
+                || color.skin_tone.saturation.abs() > 1e-4
+                || color.skin_tone.luminance.abs() > 1e-4,
+            has_grading: !color.color_grading.is_noop(),
+            has_calibration: !color.calibration.is_noop(),
+            calib_mat: color.calibration.to_linear_matrix(),
+            calib_shadow_tint: color.calibration.shadow_tint,
+        }
+    }
+}
+
+#[inline(always)]
+fn shade_color_pixel(
+    px: [f32; 4],
+    sw: f32,
+    color: &ColorPipeline,
+    params: &PrecomputedColorParams,
+    lut: Option<&Lut3D>,
+    baked_curve: &BakedToneCurve,
+) -> [f32; 4] {
+    // 1. Exposure + White Balance in linear light
+    let mut r = (px[0] * params.exp_mult * params.wb[0]).max(0.0);
+    let mut g = (px[1] * params.exp_mult * params.wb[1]).max(0.0);
+    let mut b = (px[2] * params.exp_mult * params.wb[2]).max(0.0);
+
+    // 1b. Camera Primary Calibration (3x3 neutral-preserving primary matrix + shadow tint)
+    if params.has_calibration {
+        let cr =
+            (params.calib_mat[0][0] * r + params.calib_mat[0][1] * g + params.calib_mat[0][2] * b)
+                .max(0.0);
+        let cg =
+            (params.calib_mat[1][0] * r + params.calib_mat[1][1] * g + params.calib_mat[1][2] * b)
+                .max(0.0);
+        let cb =
+            (params.calib_mat[2][0] * r + params.calib_mat[2][1] * g + params.calib_mat[2][2] * b)
+                .max(0.0);
+        r = cr;
+        g = cg;
+        b = cb;
+        if params.calib_shadow_tint.abs() > 1e-4 {
+            let y = linear_luma([r, g, b]);
+            let sw_t = (1.0 - (y / 0.30).clamp(0.0, 1.0)).powi(2);
+            g = (g * (1.0 - params.calib_shadow_tint * 0.14 * sw_t)).max(0.0);
+            r = (r * (1.0 + params.calib_shadow_tint * 0.07 * sw_t)).max(0.0);
+            b = (b * (1.0 + params.calib_shadow_tint * 0.07 * sw_t)).max(0.0);
+        }
+    }
+
+    // 2. Smooth Highlights / Shadows / Whites / Blacks in linear space
+    if params.has_tone {
+        let y = linear_luma([r, g, b]);
+        let shadow_w = (1.0 - (y / 0.28).clamp(0.0, 1.0)).powi(2);
+        let high_w = smoothstep(0.24, 1.05, y);
+        let black_w = (1.0 - (y / 0.14).clamp(0.0, 1.0)).powi(2);
+        let white_w = ((y - 0.65) / 0.35).clamp(0.0, 1.0).powi(2);
+
+        let tone_ev = color.shadows * 1.25 * shadow_w
+            + color.highlights * 1.45 * high_w
+            + color.blacks * 0.7 * black_w
+            + color.whites * 0.65 * white_w;
+        let gain = 2.0f32.powf(tone_ev);
+        r *= gain;
+        g *= gain;
+        b *= gain;
+
+        if color.blacks.abs() > 1e-4 {
+            let lift = if color.blacks > 0.0 {
+                color.blacks * 0.03 * black_w
+            } else {
+                color.blacks * 0.025 * black_w
+            };
+            r = (r + lift).max(0.0);
+            g = (g + lift).max(0.0);
+            b = (b + lift).max(0.0);
+        }
+    }
+
+    // 3. Atmospheric Dehaze (dark-channel veil subtraction + contrast recovery)
+    if color.dehaze.abs() > 1e-4 {
+        let min_c = r.min(g).min(b);
+        let veil = min_c.min(0.35) * color.dehaze * 0.45;
+        let gain = 1.0 + color.dehaze * 0.28;
+        r = ((r - veil) * gain).max(0.0);
+        g = ((g - veil) * gain).max(0.0);
+        b = ((b - veil) * gain).max(0.0);
+    }
+
+    // 4. Soft shoulder roll-off to keep highlights filmic when exposure > 0
+    r = soft_shoulder(r);
+    g = soft_shoulder(g);
+    b = soft_shoulder(b);
+
+    // 5. Perceptual sRGB stage: Brightness (midtone gamma) & Contrast
+    let mut sr = linear_to_srgb(r);
+    let mut sg = linear_to_srgb(g);
+    let mut sb = linear_to_srgb(b);
+
+    if color.brightness.abs() > 1e-4 {
+        let gamma = 2.0f32.powf(-color.brightness * 0.85);
+        sr = sr.clamp(0.0, 1.0).powf(gamma);
+        sg = sg.clamp(0.0, 1.0).powf(gamma);
+        sb = sb.clamp(0.0, 1.0).powf(gamma);
+    }
+
+    if color.contrast.abs() > 1e-4 {
+        let k = 1.0 + color.contrast * 0.85;
+        sr = apply_contrast(sr, k);
+        sg = apply_contrast(sg, k);
+        sb = apply_contrast(sb, k);
+    }
+
+    // 6. Vibrance (skin-protected) & Saturation (+ dehaze chroma restoration)
+    let eff_sat = color.saturation + color.dehaze * 0.18;
+    if eff_sat.abs() > 1e-4 || color.vibrance.abs() > 1e-4 {
+        let l = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+        let max_c = sr.max(sg).max(sb);
+        let min_c = sr.min(sg).min(sb);
+        let sat = max_c - min_c;
+        let vib_boost = color.vibrance * (1.0 - sat) * (1.0 - 0.65 * sw);
+        let total_sat = (1.0 + eff_sat + vib_boost).clamp(0.0, 2.2);
+        sr = (l + (sr - l) * total_sat).clamp(0.0, 1.0);
+        sg = (l + (sg - l) * total_sat).clamp(0.0, 1.0);
+        sb = (l + (sb - l) * total_sat).clamp(0.0, 1.0);
+    }
+
+    // 7. Standard Lightroom 8-Band HSL Color Mixer
+    if params.has_hsl {
+        let adj = apply_hsl_mixer([sr, sg, sb], &color.hsl);
+        sr = adj[0];
+        sg = adj[1];
+        sb = adj[2];
+    }
+
+    // 8. Targeted skin-tone HSL adjustment
+    if params.has_skin_adjust && sw > 1e-3 {
+        let mut hsl = rgb_to_hsl([sr, sg, sb]);
+        hsl[0] = (hsl[0] + color.skin_tone.hue_shift * sw).rem_euclid(360.0);
+        hsl[1] = (hsl[1] * (1.0 + color.skin_tone.saturation * 0.5 * sw)).clamp(0.0, 1.0);
+        let lum_gate = if color.skin_tone.luminance > 0.0 {
+            smoothstep(0.06, 0.32, hsl[2]) * (1.0 - smoothstep(0.64, 0.86, hsl[2]))
+        } else {
+            1.0
+        };
+        hsl[2] = (hsl[2] + color.skin_tone.luminance * 0.22 * sw * lum_gate).clamp(0.0, 1.0);
+        let adj = hsl_to_rgb(hsl);
+        sr = adj[0];
+        sg = adj[1];
+        sb = adj[2];
+    }
+
+    // 9. Three-way Color Grading (Shadows / Midtones / Highlights + Balance)
+    if params.has_grading {
+        let adj = apply_color_grading([sr, sg, sb], &color.color_grading);
+        sr = adj[0];
+        sg = adj[1];
+        sb = adj[2];
+    }
+
+    // 10. Baked 256-entry Tone Curve (Parametric + RGB + R/G/B Point Curves)
+    if baked_curve.active {
+        let adj = baked_curve.apply_srgb([sr, sg, sb]);
+        sr = adj[0];
+        sg = adj[1];
+        sb = adj[2];
+    }
+
+    // 11. Optional 3D LUT (.cube) trilinear interpolation in sRGB space (with optional skin protection)
+    if let Some(lut3d) = lut
+        && color.lut_strength > 1e-4
+    {
+        let mapped = lut3d.sample([sr, sg, sb]);
+        let prot = (sw * color.lut_skin_protect).clamp(0.0, 1.0);
+        if prot > 1e-4 {
+            let base_l = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+            let map_l = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
+            let t_luma = color.lut_strength * (1.0 - 0.35 * prot);
+            let t_chroma = color.lut_strength * (1.0 - 0.85 * prot);
+            let target_l = base_l + (map_l - base_l) * t_luma;
+            let bc0 = sr - base_l;
+            let bc1 = sg - base_l;
+            let bc2 = sb - base_l;
+            let mc0 = mapped[0] - map_l;
+            let mc1 = mapped[1] - map_l;
+            let mc2 = mapped[2] - map_l;
+            sr = (target_l + bc0 + (mc0 - bc0) * t_chroma).clamp(0.0, 1.0);
+            sg = (target_l + bc1 + (mc1 - bc1) * t_chroma).clamp(0.0, 1.0);
+            sb = (target_l + bc2 + (mc2 - bc2) * t_chroma).clamp(0.0, 1.0);
+        } else {
+            let t = color.lut_strength;
+            sr = sr + (mapped[0] - sr) * t;
+            sg = sg + (mapped[1] - sg) * t;
+            sb = sb + (mapped[2] - sb) * t;
+        }
+    }
+
+    [
+        srgb_to_linear(sr),
+        srgb_to_linear(sg),
+        srgb_to_linear(sb),
+        px[3],
+    ]
+}
+
 /// Stage 1: Complete Lightroom Basic + HSL + Tone Curve + Color Grading + 3D LUT pipeline.
 pub fn apply_color_pipeline(
     src: &LinearImage,
@@ -905,210 +1202,14 @@ pub fn apply_color_pipeline(
     lut: Option<&Lut3D>,
     baked_curve: &BakedToneCurve,
 ) -> Result<LinearImage> {
-    let exp_mult = 2.0f32.powf(color.exposure);
-    let wb = white_balance_gains(color.temp_offset, color.tint);
-    let has_tone = color.highlights.abs() > 1e-4
-        || color.shadows.abs() > 1e-4
-        || color.whites.abs() > 1e-4
-        || color.blacks.abs() > 1e-4;
-    let has_hsl = !color.hsl.is_noop();
-    let has_skin_adjust = color.skin_tone.hue_shift.abs() > 1e-4
-        || color.skin_tone.saturation.abs() > 1e-4
-        || color.skin_tone.luminance.abs() > 1e-4;
-    let has_grading = !color.color_grading.is_noop();
-    let has_calibration = !color.calibration.is_noop();
-    let calib_mat = color.calibration.to_linear_matrix();
-    let calib_shadow_tint = color.calibration.shadow_tint;
-
+    let params = PrecomputedColorParams::new(color);
     let pixels: Vec<[f32; 4]> = src
         .pixels
         .par_iter()
         .enumerate()
-        .map(|(idx, px)| {
-            // 1. Exposure + White Balance in linear light
-            let mut r = (px[0] * exp_mult * wb[0]).max(0.0);
-            let mut g = (px[1] * exp_mult * wb[1]).max(0.0);
-            let mut b = (px[2] * exp_mult * wb[2]).max(0.0);
-
-            // 1b. Camera Primary Calibration (3x3 neutral-preserving primary matrix + shadow tint)
-            if has_calibration {
-                let cr = (calib_mat[0][0] * r + calib_mat[0][1] * g + calib_mat[0][2] * b).max(0.0);
-                let cg = (calib_mat[1][0] * r + calib_mat[1][1] * g + calib_mat[1][2] * b).max(0.0);
-                let cb = (calib_mat[2][0] * r + calib_mat[2][1] * g + calib_mat[2][2] * b).max(0.0);
-                r = cr;
-                g = cg;
-                b = cb;
-                if calib_shadow_tint.abs() > 1e-4 {
-                    let y = linear_luma([r, g, b]);
-                    let sw_t = (1.0 - (y / 0.30).clamp(0.0, 1.0)).powi(2);
-                    g = (g * (1.0 - calib_shadow_tint * 0.14 * sw_t)).max(0.0);
-                    r = (r * (1.0 + calib_shadow_tint * 0.07 * sw_t)).max(0.0);
-                    b = (b * (1.0 + calib_shadow_tint * 0.07 * sw_t)).max(0.0);
-                }
-            }
-
-            // 2. Smooth Highlights / Shadows / Whites / Blacks in linear space
-            if has_tone {
-                let y = linear_luma([r, g, b]);
-                let shadow_w = (1.0 - (y / 0.28).clamp(0.0, 1.0)).powi(2);
-                let high_w = smoothstep(0.24, 1.05, y);
-                let black_w = (1.0 - (y / 0.14).clamp(0.0, 1.0)).powi(2);
-                let white_w = ((y - 0.65) / 0.35).clamp(0.0, 1.0).powi(2);
-
-                let tone_ev = color.shadows * 1.25 * shadow_w
-                    + color.highlights * 1.45 * high_w
-                    + color.blacks * 0.7 * black_w
-                    + color.whites * 0.65 * white_w;
-                let gain = 2.0f32.powf(tone_ev);
-                r *= gain;
-                g *= gain;
-                b *= gain;
-
-                if color.blacks.abs() > 1e-4 {
-                    let lift = if color.blacks > 0.0 {
-                        color.blacks * 0.03 * black_w
-                    } else {
-                        color.blacks * 0.025 * black_w
-                    };
-                    r = (r + lift).max(0.0);
-                    g = (g + lift).max(0.0);
-                    b = (b + lift).max(0.0);
-                }
-            }
-
-            // 3. Atmospheric Dehaze (dark-channel veil subtraction + contrast recovery)
-            if color.dehaze.abs() > 1e-4 {
-                let min_c = r.min(g).min(b);
-                let veil = min_c.min(0.35) * color.dehaze * 0.45;
-                let gain = 1.0 + color.dehaze * 0.28;
-                r = ((r - veil) * gain).max(0.0);
-                g = ((g - veil) * gain).max(0.0);
-                b = ((b - veil) * gain).max(0.0);
-            }
-
-            // 4. Soft shoulder roll-off to keep highlights filmic when exposure > 0
-            r = soft_shoulder(r);
-            g = soft_shoulder(g);
-            b = soft_shoulder(b);
-
-            // 5. Perceptual sRGB stage: Brightness (midtone gamma) & Contrast
-            let mut sr = linear_to_srgb(r);
-            let mut sg = linear_to_srgb(g);
-            let mut sb = linear_to_srgb(b);
-
-            if color.brightness.abs() > 1e-4 {
-                let gamma = 2.0f32.powf(-color.brightness * 0.85);
-                sr = sr.clamp(0.0, 1.0).powf(gamma);
-                sg = sg.clamp(0.0, 1.0).powf(gamma);
-                sb = sb.clamp(0.0, 1.0).powf(gamma);
-            }
-
-            if color.contrast.abs() > 1e-4 {
-                let k = 1.0 + color.contrast * 0.85;
-                sr = apply_contrast(sr, k);
-                sg = apply_contrast(sg, k);
-                sb = apply_contrast(sb, k);
-            }
-
-            // 6. Vibrance (skin-protected) & Saturation (+ dehaze chroma restoration)
-            let eff_sat = color.saturation + color.dehaze * 0.18;
-            if eff_sat.abs() > 1e-4 || color.vibrance.abs() > 1e-4 {
-                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-                let l = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
-                let max_c = sr.max(sg).max(sb);
-                let min_c = sr.min(sg).min(sb);
-                let sat = max_c - min_c;
-                let vib_boost = color.vibrance * (1.0 - sat) * (1.0 - 0.65 * sw);
-                let total_sat = (1.0 + eff_sat + vib_boost).clamp(0.0, 2.2);
-                sr = (l + (sr - l) * total_sat).clamp(0.0, 1.0);
-                sg = (l + (sg - l) * total_sat).clamp(0.0, 1.0);
-                sb = (l + (sb - l) * total_sat).clamp(0.0, 1.0);
-            }
-
-            // 7. Standard Lightroom 8-Band HSL Color Mixer
-            if has_hsl {
-                let adj = apply_hsl_mixer([sr, sg, sb], &color.hsl);
-                sr = adj[0];
-                sg = adj[1];
-                sb = adj[2];
-            }
-
-            // 8. Targeted skin-tone HSL adjustment
-            if has_skin_adjust {
-                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-                if sw > 1e-3 {
-                    let mut hsl = rgb_to_hsl([sr, sg, sb]);
-                    hsl[0] = (hsl[0] + color.skin_tone.hue_shift * sw).rem_euclid(360.0);
-                    hsl[1] = (hsl[1] * (1.0 + color.skin_tone.saturation * 0.5 * sw)).clamp(0.0, 1.0);
-                    // Confine positive lift to midtones. A soft mask can still
-                    // cover eyelashes, deep creases and sunlit rim highlights.
-                    let lum_gate = if color.skin_tone.luminance > 0.0 {
-                        smoothstep(0.06, 0.32, hsl[2])
-                            * (1.0 - smoothstep(0.64, 0.86, hsl[2]))
-                    } else {
-                        1.0
-                    };
-                    hsl[2] =
-                        (hsl[2] + color.skin_tone.luminance * 0.22 * sw * lum_gate).clamp(0.0, 1.0);
-                    let adj = hsl_to_rgb(hsl);
-                    sr = adj[0];
-                    sg = adj[1];
-                    sb = adj[2];
-                }
-            }
-
-            // 9. Three-way Color Grading (Shadows / Midtones / Highlights + Balance)
-            if has_grading {
-                let adj = apply_color_grading([sr, sg, sb], &color.color_grading);
-                sr = adj[0];
-                sg = adj[1];
-                sb = adj[2];
-            }
-
-            // 10. Baked 256-entry Tone Curve (Parametric + RGB + R/G/B Point Curves)
-            if baked_curve.active {
-                let adj = baked_curve.apply_srgb([sr, sg, sb]);
-                sr = adj[0];
-                sg = adj[1];
-                sb = adj[2];
-            }
-
-            // 11. Optional 3D LUT (.cube) trilinear interpolation in sRGB space (with optional skin protection)
-            if let Some(lut3d) = lut
-                && color.lut_strength > 1e-4
-            {
-                let mapped = lut3d.sample([sr, sg, sb]);
-                let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
-                let prot = (sw * color.lut_skin_protect).clamp(0.0, 1.0);
-                if prot > 1e-4 {
-                    let base_l = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
-                    let map_l = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
-                    let t_luma = color.lut_strength * (1.0 - 0.35 * prot);
-                    let t_chroma = color.lut_strength * (1.0 - 0.85 * prot);
-                    let target_l = base_l + (map_l - base_l) * t_luma;
-                    let bc0 = sr - base_l;
-                    let bc1 = sg - base_l;
-                    let bc2 = sb - base_l;
-                    let mc0 = mapped[0] - map_l;
-                    let mc1 = mapped[1] - map_l;
-                    let mc2 = mapped[2] - map_l;
-                    sr = (target_l + bc0 + (mc0 - bc0) * t_chroma).clamp(0.0, 1.0);
-                    sg = (target_l + bc1 + (mc1 - bc1) * t_chroma).clamp(0.0, 1.0);
-                    sb = (target_l + bc2 + (mc2 - bc2) * t_chroma).clamp(0.0, 1.0);
-                } else {
-                    let t = color.lut_strength;
-                    sr = sr + (mapped[0] - sr) * t;
-                    sg = sg + (mapped[1] - sg) * t;
-                    sb = sb + (mapped[2] - sb) * t;
-                }
-            }
-
-            [
-                srgb_to_linear(sr),
-                srgb_to_linear(sg),
-                srgb_to_linear(sb),
-                px[3],
-            ]
+        .map(|(idx, &px)| {
+            let sw = skin_mask.map(|m| m.data[idx]).unwrap_or(0.0);
+            shade_color_pixel(px, sw, color, &params, lut, baked_curve)
         })
         .collect();
 
@@ -1357,9 +1458,10 @@ fn guided_filter_rgb(
         ch_g.push(px[1]);
         ch_b.push(px[2]);
     }
-    let fr = guided_filter(guidance, &MaskBuffer { width: w, height: h, data: ch_r }, radius, eps)?;
-    let fg = guided_filter(guidance, &MaskBuffer { width: w, height: h, data: ch_g }, radius, eps)?;
-    let fb = guided_filter(guidance, &MaskBuffer { width: w, height: h, data: ch_b }, radius, eps)?;
+    let stats = GuidedGuidanceStats::new(guidance, radius, eps);
+    let fr = stats.filter(guidance, &MaskBuffer { width: w, height: h, data: ch_r }, radius)?;
+    let fg = stats.filter(guidance, &MaskBuffer { width: w, height: h, data: ch_g }, radius)?;
+    let fb = stats.filter(guidance, &MaskBuffer { width: w, height: h, data: ch_b }, radius)?;
     Ok((fr, fg, fb))
 }
 
@@ -1378,9 +1480,10 @@ fn apply_frequency_separation(
     let (low_r, low_g, low_b) = guided_filter_rgb(src, &guidance, radius, 0.015)?;
 
     let smooth_radius = (radius * 2).min(64);
-    let even_r = guided_filter(&guidance, &low_r, smooth_radius, 0.04)?;
-    let even_g = guided_filter(&guidance, &low_g, smooth_radius, 0.04)?;
-    let even_b = guided_filter(&guidance, &low_b, smooth_radius, 0.04)?;
+    let even_stats = GuidedGuidanceStats::new(&guidance, smooth_radius, 0.04);
+    let even_r = even_stats.filter(&guidance, &low_r, smooth_radius)?;
+    let even_g = even_stats.filter(&guidance, &low_g, smooth_radius)?;
+    let even_b = even_stats.filter(&guidance, &low_b, smooth_radius)?;
 
     let evenness = retouch.frequency_separation.skin_evenness;
     let tex_preserve = retouch.frequency_separation.texture_preserve;
@@ -1523,36 +1626,36 @@ fn apply_chroma_evenness(
     let h = src.height;
     let n = (w as usize) * (h as usize);
     let guidance = src.to_luma_mask();
-    let mut lab_l = Vec::with_capacity(n);
-    let mut lab_a = Vec::with_capacity(n);
-    let mut lab_b = Vec::with_capacity(n);
-    for px in &src.pixels {
-        let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
-        lab_l.push(lab[0]);
-        lab_a.push(((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0));
-        lab_b.push(((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0));
-    }
+    let mut lab_l = vec![0.0f32; n];
+    let mut lab_a = vec![0.0f32; n];
+    let mut lab_b = vec![0.0f32; n];
+    lab_l
+        .par_iter_mut()
+        .zip(lab_a.par_iter_mut())
+        .zip(lab_b.par_iter_mut())
+        .zip(src.pixels.par_iter())
+        .for_each(|(((l_out, a_out), b_out), px)| {
+            let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+            *l_out = lab[0];
+            *a_out = ((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0);
+            *b_out = ((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0);
+        });
     let chroma_radius = (radius * 2).clamp(3, 64);
-    let smooth_a = guided_filter(
-        &guidance,
-        &MaskBuffer {
-            width: w,
-            height: h,
-            data: lab_a.clone(),
-        },
-        chroma_radius,
-        0.025,
-    )?;
-    let smooth_b = guided_filter(
-        &guidance,
-        &MaskBuffer {
-            width: w,
-            height: h,
-            data: lab_b.clone(),
-        },
-        chroma_radius,
-        0.025,
-    )?;
+    let stats = GuidedGuidanceStats::new(&guidance, chroma_radius, 0.025);
+    let mask_a = MaskBuffer {
+        width: w,
+        height: h,
+        data: lab_a,
+    };
+    let mask_b = MaskBuffer {
+        width: w,
+        height: h,
+        data: lab_b,
+    };
+    let smooth_a = stats.filter(&guidance, &mask_a, chroma_radius)?;
+    let smooth_b = stats.filter(&guidance, &mask_b, chroma_radius)?;
+    let lab_a = &mask_a.data;
+    let lab_b = &mask_b.data;
 
     let pixels: Vec<[f32; 4]> = (0..n)
         .into_par_iter()
@@ -1584,11 +1687,13 @@ fn estimate_robust_skin_lab(src: &LinearImage, skin_mask: &MaskBuffer) -> Option
     let mut ls = Vec::new();
     let mut as_ = Vec::new();
     let mut bs = Vec::new();
+    let step = (src.pixels.len() / 65_536).max(1);
 
-    for (idx, px) in src.pixels.iter().enumerate() {
+    for idx in (0..src.pixels.len()).step_by(step) {
         if skin_mask.data[idx] < 0.5 {
             continue;
         }
+        let px = src.pixels[idx];
         let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
         if (20.0..=90.0).contains(&lab[0]) {
             ls.push(lab[0]);
@@ -1637,47 +1742,44 @@ fn apply_skin_tone_unify(
     let n = (w as usize) * (h as usize);
     let guidance = src.to_luma_mask();
 
-    let mut lab_l = Vec::with_capacity(n);
-    let mut lab_a = Vec::with_capacity(n);
-    let mut lab_b = Vec::with_capacity(n);
-    for px in &src.pixels {
-        let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
-        lab_l.push((lab[0] / 100.0).clamp(0.0, 1.0));
-        lab_a.push(((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0));
-        lab_b.push(((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0));
-    }
+    let mut lab_l = vec![0.0f32; n];
+    let mut lab_a = vec![0.0f32; n];
+    let mut lab_b = vec![0.0f32; n];
+    lab_l
+        .par_iter_mut()
+        .zip(lab_a.par_iter_mut())
+        .zip(lab_b.par_iter_mut())
+        .zip(src.pixels.par_iter())
+        .for_each(|(((l_out, a_out), b_out), px)| {
+            let lab = linear_rgb_to_lab([px[0], px[1], px[2]]);
+            *l_out = (lab[0] / 100.0).clamp(0.0, 1.0);
+            *a_out = ((lab[1] + 128.0) / 256.0).clamp(0.0, 1.0);
+            *b_out = ((lab[2] + 128.0) / 256.0).clamp(0.0, 1.0);
+        });
 
     let r_low = (radius * 2).clamp(4, 64);
-    let low_l = guided_filter(
-        &guidance,
-        &MaskBuffer {
-            width: w,
-            height: h,
-            data: lab_l.clone(),
-        },
-        r_low,
-        0.04,
-    )?;
-    let low_a = guided_filter(
-        &guidance,
-        &MaskBuffer {
-            width: w,
-            height: h,
-            data: lab_a.clone(),
-        },
-        r_low,
-        0.03,
-    )?;
-    let low_b = guided_filter(
-        &guidance,
-        &MaskBuffer {
-            width: w,
-            height: h,
-            data: lab_b.clone(),
-        },
-        r_low,
-        0.03,
-    )?;
+    let mask_l = MaskBuffer {
+        width: w,
+        height: h,
+        data: lab_l,
+    };
+    let mask_a = MaskBuffer {
+        width: w,
+        height: h,
+        data: lab_a,
+    };
+    let mask_b = MaskBuffer {
+        width: w,
+        height: h,
+        data: lab_b,
+    };
+    let low_l = guided_filter(&guidance, &mask_l, r_low, 0.04)?;
+    let chroma_stats = GuidedGuidanceStats::new(&guidance, r_low, 0.03);
+    let low_a = chroma_stats.filter(&guidance, &mask_a, r_low)?;
+    let low_b = chroma_stats.filter(&guidance, &mask_b, r_low)?;
+    let lab_l = &mask_l.data;
+    let lab_a = &mask_a.data;
+    let lab_b = &mask_b.data;
 
     let strength = cfg.strength;
     let c_w = cfg.chroma_unify * strength;
@@ -2073,73 +2175,165 @@ pub fn apply_geometry(src: &LinearImage, geom: &GeometryPipeline) -> Result<Line
     LinearImage::from_pixels(out_w, out_h, pixels)
 }
 
-/// Stage 5: Post-Crop Vignette & Deterministic Photographic Film Grain.
-pub fn apply_effects(src: &LinearImage, effects: &EffectsPipeline) -> Result<LinearImage> {
+#[derive(Clone, Copy)]
+struct PrecomputedEffectsParams {
+    wf: f32,
+    hf: f32,
+    vig_active: bool,
+    grain_active: bool,
+    vig_amount: f32,
+    sx: f32,
+    sy: f32,
+    edge0: f32,
+    edge1: f32,
+    grain_amount: f32,
+    grain_size: f32,
+    grain_roughness: f32,
+}
+
+impl PrecomputedEffectsParams {
+    fn new(w: u32, h: u32, effects: &EffectsPipeline) -> Self {
+        let wf = w as f32;
+        let hf = h as f32;
+        let aspect = wf / hf;
+        let vig = &effects.vignette;
+        let grain = &effects.grain;
+        let circ_scale_x = if aspect >= 1.0 { aspect } else { 1.0 };
+        let circ_scale_y = if aspect < 1.0 { 1.0 / aspect } else { 1.0 };
+        let round_t = (vig.roundness * 0.5 + 0.5).clamp(0.0, 1.0);
+        let sx = 1.0 + (circ_scale_x - 1.0) * round_t;
+        let sy = 1.0 + (circ_scale_y - 1.0) * round_t;
+        let edge0 = (vig.midpoint * 0.85).clamp(0.0, 0.95);
+        let edge1 = (edge0 + vig.feather * 0.75 + 0.05).min(1.5);
+        Self {
+            wf,
+            hf,
+            vig_active: vig.amount.abs() > 1e-4,
+            grain_active: grain.amount > 1e-4,
+            vig_amount: vig.amount,
+            sx,
+            sy,
+            edge0,
+            edge1,
+            grain_amount: grain.amount,
+            grain_size: grain.size,
+            grain_roughness: grain.roughness,
+        }
+    }
+}
+
+#[inline(always)]
+fn shade_effects_pixel(
+    mut px: [f32; 4],
+    x: u32,
+    ny_sy_sq: f32,
+    gy_hash: u32,
+    y_hash: u32,
+    ep: &PrecomputedEffectsParams,
+) -> [f32; 4] {
+    if ep.vig_active {
+        let nx = ((x as f32 + 0.5) / ep.wf) * 2.0 - 1.0;
+        let dist = ((nx * ep.sx).powi(2) + ny_sy_sq).sqrt() / 1.414_213_5;
+        let v_mask = smoothstep(ep.edge0, ep.edge1, dist);
+        let gain = 2.0f32.powf(ep.vig_amount * 1.8 * v_mask);
+        px[0] = soft_shoulder(px[0] * gain);
+        px[1] = soft_shoulder(px[1] * gain);
+        px[2] = soft_shoulder(px[2] * gain);
+    }
+
+    if ep.grain_active {
+        let gx = (x as f32 / ep.grain_size).floor() as u32;
+        let coarse = hash_to_signed_f32(pcg_hash(gx ^ gy_hash));
+        let fine = hash_to_signed_f32(pcg_hash(x ^ y_hash));
+        let noise = coarse * (1.0 - 0.5 * ep.grain_roughness) + fine * (0.5 * ep.grain_roughness);
+
+        let y_srgb = linear_to_srgb(linear_luma([px[0], px[1], px[2]]));
+        let mid_w = (4.0 * y_srgb * (1.0 - y_srgb)).clamp(0.15, 1.0);
+        let delta = noise * ep.grain_amount * 0.10 * mid_w;
+
+        let sr = (linear_to_srgb(px[0]) + delta).clamp(0.0, 1.0);
+        let sg = (linear_to_srgb(px[1]) + delta).clamp(0.0, 1.0);
+        let sb = (linear_to_srgb(px[2]) + delta).clamp(0.0, 1.0);
+        px[0] = srgb_to_linear(sr);
+        px[1] = srgb_to_linear(sg);
+        px[2] = srgb_to_linear(sb);
+    }
+
+    px
+}
+
+fn apply_color_and_effects_fused(
+    src: &LinearImage,
+    color: &ColorPipeline,
+    effects: &EffectsPipeline,
+    lut: Option<&Lut3D>,
+    baked_curve: &BakedToneCurve,
+) -> Result<LinearImage> {
     let w = src.width;
     let h = src.height;
-    let wf = w as f32;
-    let hf = h as f32;
-    let aspect = wf / hf;
+    let w_usize = w as usize;
+    let cp = PrecomputedColorParams::new(color);
+    let ep = PrecomputedEffectsParams::new(w, h, effects);
+    let has_effects = ep.vig_active || ep.grain_active;
 
-    let vig = &effects.vignette;
-    let grain = &effects.grain;
-    let vig_active = vig.amount.abs() > 1e-4;
-    let grain_active = grain.amount > 1e-4;
-
-    let pixels: Vec<[f32; 4]> = (0..h)
-        .into_par_iter()
-        .flat_map_iter(|y| {
-            (0..w).map(move |x| {
-                let mut px = src.pixels[(y * w + x) as usize];
-
-                // 1. Post-crop vignette in linear exposure stops
-                if vig_active {
-                    let nx = ((x as f32 + 0.5) / wf) * 2.0 - 1.0;
-                    let ny = ((y as f32 + 0.5) / hf) * 2.0 - 1.0;
-
-                    // Roundness blends between frame-following ellipse (-1) and circular (+1)
-                    let circ_scale_x = if aspect >= 1.0 { aspect } else { 1.0 };
-                    let circ_scale_y = if aspect < 1.0 { 1.0 / aspect } else { 1.0 };
-                    let round_t = (vig.roundness * 0.5 + 0.5).clamp(0.0, 1.0);
-                    let sx = 1.0 + (circ_scale_x - 1.0) * round_t;
-                    let sy = 1.0 + (circ_scale_y - 1.0) * round_t;
-
-                    let dist = ((nx * sx).powi(2) + (ny * sy).powi(2)).sqrt() / 1.414_213_5;
-                    let edge0 = (vig.midpoint * 0.85).clamp(0.0, 0.95);
-                    let edge1 = (edge0 + vig.feather * 0.75 + 0.05).min(1.5);
-                    let v_mask = smoothstep(edge0, edge1, dist);
-                    let gain = 2.0f32.powf(vig.amount * 1.8 * v_mask);
-                    px[0] = soft_shoulder(px[0] * gain);
-                    px[1] = soft_shoulder(px[1] * gain);
-                    px[2] = soft_shoulder(px[2] * gain);
+    let mut pixels = vec![[0.0f32; 4]; w_usize * (h as usize)];
+    pixels
+        .par_chunks_mut(w_usize)
+        .enumerate()
+        .for_each(|(y_usize, out_row)| {
+            let y = y_usize as u32;
+            let src_row = &src.pixels[y_usize * w_usize..(y_usize + 1) * w_usize];
+            if has_effects {
+                let ny = ((y as f32 + 0.5) / ep.hf) * 2.0 - 1.0;
+                let ny_sy_sq = (ny * ep.sy).powi(2);
+                let gy = (y as f32 / ep.grain_size).floor() as u32;
+                let gy_hash = pcg_hash(gy.wrapping_add(0x9e37_79b9));
+                let y_hash = pcg_hash(y.wrapping_add(0x85eb_ca6b));
+                for (x_usize, (dst, &src_px)) in
+                    out_row.iter_mut().zip(src_row.iter()).enumerate()
+                {
+                    let graded = shade_color_pixel(src_px, 0.0, color, &cp, lut, baked_curve);
+                    *dst = shade_effects_pixel(graded, x_usize as u32, ny_sy_sq, gy_hash, y_hash, &ep);
                 }
-
-                // 2. Deterministic film grain (midtone-weighted, matching WGSL PCG hash bit-for-bit)
-                if grain_active {
-                    let gx = (x as f32 / grain.size).floor() as u32;
-                    let gy = (y as f32 / grain.size).floor() as u32;
-                    let coarse = hash_to_signed_f32(pcg_hash(gx ^ pcg_hash(gy.wrapping_add(0x9e37_79b9))));
-                    let fine = hash_to_signed_f32(pcg_hash(x ^ pcg_hash(y.wrapping_add(0x85eb_ca6b))));
-                    let noise = coarse * (1.0 - 0.5 * grain.roughness) + fine * (0.5 * grain.roughness);
-
-                    let y_srgb = linear_to_srgb(linear_luma([px[0], px[1], px[2]]));
-                    let mid_w = (4.0 * y_srgb * (1.0 - y_srgb)).clamp(0.15, 1.0);
-                    let delta = noise * grain.amount * 0.10 * mid_w;
-
-                    let sr = (linear_to_srgb(px[0]) + delta).clamp(0.0, 1.0);
-                    let sg = (linear_to_srgb(px[1]) + delta).clamp(0.0, 1.0);
-                    let sb = (linear_to_srgb(px[2]) + delta).clamp(0.0, 1.0);
-                    px[0] = srgb_to_linear(sr);
-                    px[1] = srgb_to_linear(sg);
-                    px[2] = srgb_to_linear(sb);
+            } else {
+                for (dst, &src_px) in out_row.iter_mut().zip(src_row.iter()) {
+                    *dst = shade_color_pixel(src_px, 0.0, color, &cp, lut, baked_curve);
                 }
-
-                px
-            })
-        })
-        .collect();
+            }
+        });
 
     LinearImage::from_pixels(w, h, pixels)
+}
+
+fn apply_effects_in_place(img: &mut LinearImage, effects: &EffectsPipeline) {
+    let w = img.width;
+    let h = img.height;
+    let w_usize = w as usize;
+    let ep = PrecomputedEffectsParams::new(w, h, effects);
+    if !ep.vig_active && !ep.grain_active {
+        return;
+    }
+    img.pixels
+        .par_chunks_mut(w_usize)
+        .enumerate()
+        .for_each(|(y_usize, row)| {
+            let y = y_usize as u32;
+            let ny = ((y as f32 + 0.5) / ep.hf) * 2.0 - 1.0;
+            let ny_sy_sq = (ny * ep.sy).powi(2);
+            let gy = (y as f32 / ep.grain_size).floor() as u32;
+            let gy_hash = pcg_hash(gy.wrapping_add(0x9e37_79b9));
+            let y_hash = pcg_hash(y.wrapping_add(0x85eb_ca6b));
+            for (x_usize, px) in row.iter_mut().enumerate() {
+                *px = shade_effects_pixel(*px, x_usize as u32, ny_sy_sq, gy_hash, y_hash, &ep);
+            }
+        });
+}
+
+/// Stage 5: Post-Crop Vignette & Deterministic Photographic Film Grain.
+pub fn apply_effects(src: &LinearImage, effects: &EffectsPipeline) -> Result<LinearImage> {
+    let mut out = src.clone();
+    apply_effects_in_place(&mut out, effects);
+    Ok(out)
 }
 
 #[inline]

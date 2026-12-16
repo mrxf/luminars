@@ -13,6 +13,7 @@ raw = ["dep:rawler"]
 flate2.workspace = true
 image.workspace = true
 rawler = { workspace = true, optional = true }
+rayon.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

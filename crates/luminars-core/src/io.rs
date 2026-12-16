@@ -38,6 +38,11 @@ impl OutputFormat {
 /// Pluggable decoder trait (extendable to RAW decoders such as `rawler` / LibRaw).
 pub trait ImageDecoder: Send + Sync {
     fn decode_path(&self, path: &Path) -> Result<LinearImage>;
+
+    /// Decode a downscaled preview with longest edge `<= max_long_edge` (fast-pathed for camera RAW).
+    fn decode_preview_path(&self, path: &Path, max_long_edge: u32) -> Result<LinearImage> {
+        self.decode_path(path)?.downscale_to_max_edge(max_long_edge)
+    }
 }
 
 /// Pluggable encoder trait.
@@ -80,6 +85,13 @@ impl ImageDecoder for StandardImageIo {
             }
         }
     }
+
+    fn decode_preview_path(&self, path: &Path, max_long_edge: u32) -> Result<LinearImage> {
+        if crate::raw::is_raw_path(path) {
+            return crate::raw::decode_raw_preview_linear(path, max_long_edge);
+        }
+        self.decode_path(path)?.downscale_to_max_edge(max_long_edge)
+    }
 }
 
 impl ImageEncoder for StandardImageIo {
@@ -95,17 +107,25 @@ impl ImageEncoder for StandardImageIo {
 
         match format {
             OutputFormat::Jpeg { quality } => {
-                let rgba = image.to_srgb_u8();
-                let mut rgb = Vec::with_capacity((image.width as usize) * (image.height as usize) * 3);
-                for px in rgba.chunks_exact(4) {
-                    rgb.extend_from_slice(&px[..3]);
-                }
+                let rgb = image.to_srgb_rgb_u8();
                 let file = std::fs::File::create(path).map_err(|source| LuminarsError::Io {
                     path: Some(path.to_path_buf()),
                     source,
                 })?;
-                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality);
-                encoder.encode(&rgb, image.width, image.height, image::ExtendedColorType::Rgb8)?;
+                let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+                let mut encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
+                encoder.encode(
+                    &rgb,
+                    image.width,
+                    image.height,
+                    image::ExtendedColorType::Rgb8,
+                )?;
+                use std::io::Write;
+                writer.flush().map_err(|source| LuminarsError::Io {
+                    path: Some(path.to_path_buf()),
+                    source,
+                })?;
             }
             OutputFormat::Png8 | OutputFormat::Webp => {
                 let rgba = image.to_srgb_u8();

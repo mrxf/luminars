@@ -2,6 +2,7 @@
 
 use crate::color::{linear_luma, linear_to_srgb, srgb_to_linear};
 use crate::error::{LuminarsError, Result};
+use rayon::prelude::*;
 
 /// Linear-light `f32` RGBA image buffer.
 ///
@@ -44,15 +45,17 @@ impl LinearImage {
         if width == 0 || height == 0 || data.len() != expected {
             return Err(LuminarsError::InvalidDimensions { width, height });
         }
-        let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
-        for px in data.chunks_exact(4) {
-            pixels.push([
-                srgb_to_linear(px[0] as f32 / 255.0),
-                srgb_to_linear(px[1] as f32 / 255.0),
-                srgb_to_linear(px[2] as f32 / 255.0),
-                px[3] as f32 / 255.0,
-            ]);
-        }
+        let pixels: Vec<[f32; 4]> = data
+            .par_chunks_exact(4)
+            .map(|px| {
+                [
+                    srgb_to_linear(px[0] as f32 / 255.0),
+                    srgb_to_linear(px[1] as f32 / 255.0),
+                    srgb_to_linear(px[2] as f32 / 255.0),
+                    px[3] as f32 / 255.0,
+                ]
+            })
+            .collect();
         Ok(Self {
             width,
             height,
@@ -66,15 +69,17 @@ impl LinearImage {
         if width == 0 || height == 0 || data.len() != expected {
             return Err(LuminarsError::InvalidDimensions { width, height });
         }
-        let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
-        for px in data.chunks_exact(4) {
-            pixels.push([
-                srgb_to_linear(px[0] as f32 / 65535.0),
-                srgb_to_linear(px[1] as f32 / 65535.0),
-                srgb_to_linear(px[2] as f32 / 65535.0),
-                px[3] as f32 / 65535.0,
-            ]);
-        }
+        let pixels: Vec<[f32; 4]> = data
+            .par_chunks_exact(4)
+            .map(|px| {
+                [
+                    srgb_to_linear(px[0] as f32 / 65535.0),
+                    srgb_to_linear(px[1] as f32 / 65535.0),
+                    srgb_to_linear(px[2] as f32 / 65535.0),
+                    px[3] as f32 / 65535.0,
+                ]
+            })
+            .collect();
         Ok(Self {
             width,
             height,
@@ -92,17 +97,60 @@ impl LinearImage {
             [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
         ];
 
-        let mut out = Vec::with_capacity(self.pixels.len() * 4);
         let w = self.width as usize;
-        for (idx, px) in self.pixels.iter().enumerate() {
-            let x = idx % w;
-            let y = idx / w;
-            let dither = (BAYER_4X4[y & 3][x & 3] - 0.5) / 255.0;
-            out.push(((linear_to_srgb(px[0]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8);
-            out.push(((linear_to_srgb(px[1]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8);
-            out.push(((linear_to_srgb(px[2]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8);
-            out.push((px[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+        let mut out = vec![0u8; self.pixels.len() * 4];
+        if w == 0 {
+            return out;
         }
+        out.par_chunks_mut(w * 4)
+            .enumerate()
+            .for_each(|(y, out_row)| {
+                let src_row = &self.pixels[y * w..(y + 1) * w];
+                let bayer_row = &BAYER_4X4[y & 3];
+                for (x, (dst, px)) in out_row.chunks_exact_mut(4).zip(src_row.iter()).enumerate() {
+                    let dither = (bayer_row[x & 3] - 0.5) / 255.0;
+                    dst[0] =
+                        ((linear_to_srgb(px[0]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[1] =
+                        ((linear_to_srgb(px[1]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[2] =
+                        ((linear_to_srgb(px[2]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[3] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            });
+        out
+    }
+
+    /// Encode linear `f32` directly to 3-channel 8-bit sRGB RGB (with identical deterministic
+    /// 4x4 Bayer dithering as [`Self::to_srgb_u8`], avoiding an intermediate RGBA allocation).
+    pub fn to_srgb_rgb_u8(&self) -> Vec<u8> {
+        const BAYER_4X4: [[f32; 4]; 4] = [
+            [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
+            [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],
+            [3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0],
+            [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
+        ];
+
+        let w = self.width as usize;
+        let mut out = vec![0u8; self.pixels.len() * 3];
+        if w == 0 {
+            return out;
+        }
+        out.par_chunks_mut(w * 3)
+            .enumerate()
+            .for_each(|(y, out_row)| {
+                let src_row = &self.pixels[y * w..(y + 1) * w];
+                let bayer_row = &BAYER_4X4[y & 3];
+                for (x, (dst, px)) in out_row.chunks_exact_mut(3).zip(src_row.iter()).enumerate() {
+                    let dither = (bayer_row[x & 3] - 0.5) / 255.0;
+                    dst[0] =
+                        ((linear_to_srgb(px[0]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[1] =
+                        ((linear_to_srgb(px[1]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[2] =
+                        ((linear_to_srgb(px[2]) + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            });
         out
     }
 
@@ -213,45 +261,52 @@ impl LinearImage {
                 height: new_h,
             });
         }
-        let mut out = Vec::with_capacity((new_w as usize) * (new_h as usize));
         let sx = self.width as f32 / new_w as f32;
         let sy = self.height as f32 / new_h as f32;
         let downscaling = sx > 1.5 || sy > 1.5;
+        let nw = new_w as usize;
+        let mut out = vec![[0.0f32; 4]; nw * (new_h as usize)];
 
-        for y in 0..new_h {
-            for x in 0..new_w {
+        out.par_chunks_mut(nw)
+            .enumerate()
+            .for_each(|(y_usize, out_row)| {
+                let y = y_usize as u32;
                 if downscaling {
                     // Box-average over source footprint to avoid aliasing during proxy generation
-                    let x_start = (x as f32 * sx).floor() as u32;
-                    let x_end = (((x + 1) as f32 * sx).ceil() as u32)
-                        .min(self.width)
-                        .max(x_start + 1);
                     let y_start = (y as f32 * sy).floor() as u32;
                     let y_end = (((y + 1) as f32 * sy).ceil() as u32)
                         .min(self.height)
                         .max(y_start + 1);
+                    for (x_usize, dst) in out_row.iter_mut().enumerate() {
+                        let x = x_usize as u32;
+                        let x_start = (x as f32 * sx).floor() as u32;
+                        let x_end = (((x + 1) as f32 * sx).ceil() as u32)
+                            .min(self.width)
+                            .max(x_start + 1);
 
-                    let mut acc = [0.0f32; 4];
-                    let mut count = 0.0f32;
-                    for sy_i in y_start..y_end {
-                        let row_off = sy_i as usize * self.width as usize;
-                        for sx_i in x_start..x_end {
-                            let p = self.pixels[row_off + sx_i as usize];
-                            for c in 0..4 {
-                                acc[c] += p[c];
+                        let mut acc = [0.0f32; 4];
+                        let mut count = 0.0f32;
+                        for sy_i in y_start..y_end {
+                            let row_off = sy_i as usize * self.width as usize;
+                            for sx_i in x_start..x_end {
+                                let p = self.pixels[row_off + sx_i as usize];
+                                for c in 0..4 {
+                                    acc[c] += p[c];
+                                }
+                                count += 1.0;
                             }
-                            count += 1.0;
                         }
+                        let inv = 1.0 / count.max(1.0);
+                        *dst = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
                     }
-                    let inv = 1.0 / count.max(1.0);
-                    out.push([acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]);
                 } else {
-                    let src_x = (x as f32 + 0.5) * sx - 0.5;
                     let src_y = (y as f32 + 0.5) * sy - 0.5;
-                    out.push(self.sample_bilinear(src_x, src_y));
+                    for (x_usize, dst) in out_row.iter_mut().enumerate() {
+                        let src_x = (x_usize as f32 + 0.5) * sx - 0.5;
+                        *dst = self.sample_bilinear(src_x, src_y);
+                    }
                 }
-            }
-        }
+            });
         Ok(Self {
             width: new_w,
             height: new_h,
@@ -261,10 +316,24 @@ impl LinearImage {
 
     /// Extract a sub-rectangle with edge clamping (supports negative offsets for tile halos).
     pub fn extract_region(&self, x0: i32, y0: i32, w: u32, h: u32) -> Result<Self> {
-        let mut pixels = Vec::with_capacity((w as usize) * (h as usize));
-        for dy in 0..h as i32 {
-            for dx in 0..w as i32 {
-                pixels.push(self.get_clamped(x0 + dx, y0 + dy));
+        let w_usize = w as usize;
+        let mut pixels = vec![[0.0f32; 4]; w_usize * (h as usize)];
+        if pixels.len() >= 16_384 && w_usize > 0 {
+            pixels
+                .par_chunks_mut(w_usize)
+                .enumerate()
+                .for_each(|(dy, out_row)| {
+                    let sy = y0 + dy as i32;
+                    for (dx, dst) in out_row.iter_mut().enumerate() {
+                        *dst = self.get_clamped(x0 + dx as i32, sy);
+                    }
+                });
+        } else {
+            for dy in 0..h as i32 {
+                let row_off = (dy as usize) * w_usize;
+                for dx in 0..w as i32 {
+                    pixels[row_off + dx as usize] = self.get_clamped(x0 + dx, y0 + dy);
+                }
             }
         }
         Self::from_pixels(w, h, pixels)
@@ -274,7 +343,7 @@ impl LinearImage {
     pub fn to_luma_mask(&self) -> MaskBuffer {
         let data = self
             .pixels
-            .iter()
+            .par_iter()
             .map(|p| linear_luma([p[0], p[1], p[2]]))
             .collect();
         MaskBuffer {
@@ -339,12 +408,23 @@ impl MaskBuffer {
         }
         let sx = self.width as f32 / new_w as f32;
         let sy = self.height as f32 / new_h as f32;
-        let mut data = Vec::with_capacity((new_w as usize) * (new_h as usize));
-        for y in 0..new_h {
-            let src_y = (y as f32 + 0.5) * sy - 0.5;
-            for x in 0..new_w {
-                let src_x = (x as f32 + 0.5) * sx - 0.5;
-                data.push(self.sample_bilinear(src_x, src_y));
+        let nw = new_w as usize;
+        let mut data = vec![0.0f32; nw * (new_h as usize)];
+        if data.len() >= 16_384 {
+            data.par_chunks_mut(nw).enumerate().for_each(|(y, out_row)| {
+                let src_y = (y as f32 + 0.5) * sy - 0.5;
+                for (x, dst) in out_row.iter_mut().enumerate() {
+                    let src_x = (x as f32 + 0.5) * sx - 0.5;
+                    *dst = self.sample_bilinear(src_x, src_y);
+                }
+            });
+        } else {
+            for y in 0..new_h as usize {
+                let src_y = (y as f32 + 0.5) * sy - 0.5;
+                for x in 0..nw {
+                    let src_x = (x as f32 + 0.5) * sx - 0.5;
+                    data[y * nw + x] = self.sample_bilinear(src_x, src_y);
+                }
             }
         }
         Ok(Self {

@@ -15,6 +15,7 @@ onnx-dynamic = ["onnx", "ort/load-dynamic"]
 
 [dependencies]
 luminars-core.workspace = true
+rayon.workspace = true
 schemars.workspace = true
 serde.workspace = true
 sha2.workspace = true

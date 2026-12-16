@@ -1,6 +1,7 @@
 //! Shared, deterministic source-space preparation for CPU and GPU portrait passes.
 use luminars_core::{BlemishRemovalConfig, LinearImage, MaskBuffer, Result};
 use luminars_vision::{box_filter, guided_filter};
+use rayon::prelude::*;
 use std::borrow::Cow;
 
 fn ramp(lo: f32, hi: f32, x: f32) -> f32 {
@@ -27,16 +28,32 @@ pub(crate) fn protected_skin_masks(
     let local = box_filter(&y.data, src.width as usize, src.height as usize, radius);
     let refined = guided_filter(&y, coarse, radius, 2e-3)?;
     let n = refined.data.len();
-    let mut skin_data = Vec::with_capacity(n);
-    let mut lit_data = Vec::with_capacity(n);
-    for i in 0..n {
-        let value = y.data[i];
-        let ratio = value / local[i].max(1e-5);
-        let dark_guard = ramp(0.012, 0.047, value) * ramp(0.15, 0.46, ratio);
-        let hi_guard = 1.0 - ramp(0.65, 0.90, value);
-        let base = refined.data[i].min(coarse.data[i]) * dark_guard;
-        lit_data.push(base);
-        skin_data.push(base * hi_guard);
+    let mut skin_data = vec![0.0f32; n];
+    let mut lit_data = vec![0.0f32; n];
+    if n >= 16_384 {
+        skin_data
+            .par_iter_mut()
+            .zip(lit_data.par_iter_mut())
+            .enumerate()
+            .for_each(|(i, (skin_out, lit_out))| {
+                let value = y.data[i];
+                let ratio = value / local[i].max(1e-5);
+                let dark_guard = ramp(0.012, 0.047, value) * ramp(0.15, 0.46, ratio);
+                let hi_guard = 1.0 - ramp(0.65, 0.90, value);
+                let base = refined.data[i].min(coarse.data[i]) * dark_guard;
+                *lit_out = base;
+                *skin_out = base * hi_guard;
+            });
+    } else {
+        for i in 0..n {
+            let value = y.data[i];
+            let ratio = value / local[i].max(1e-5);
+            let dark_guard = ramp(0.012, 0.047, value) * ramp(0.15, 0.46, ratio);
+            let hi_guard = 1.0 - ramp(0.65, 0.90, value);
+            let base = refined.data[i].min(coarse.data[i]) * dark_guard;
+            lit_data[i] = base;
+            skin_data[i] = base * hi_guard;
+        }
     }
     Ok(ProtectedSkinMasks {
         skin: MaskBuffer {
