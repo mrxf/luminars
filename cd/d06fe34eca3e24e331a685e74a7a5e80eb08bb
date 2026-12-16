@@ -1,0 +1,28 @@
+crates/luminars-core/Cargo.toml
+  h_8f297825d1fe21 16
+crates/luminars-core/src/image_buf.rs
+  h_8f297825d1fe21 5,48-58,72-82,101-137,139-153,267-268,270-273,280-296,299-300,304-307,309,319-336,346,411-427
+crates/luminars-core/src/io.rs
+  h_8f297825d1fe21 41-45,88-94,110,115-128
+crates/luminars-render/src/cpu.rs
+  h_8f297825d1fe21 38-39,116-162,209-234,299-309,311-317,370,818,846,848,856-864,882-888,890,914,916-917,920-926,946-947,971-1008,1010,1013-1040,1042-1069,1071-1079,1081-1096,1098-1103,1105-1117,1119-1125,1127-1142,1144-1150,1152-1158,1160-1187,1189-1195,1197-1212,1461-1464,1483-1486,1629-1642,1644-1658,1690,1692,1696,1745-1758,1761-1782,2178-2192,2194-2223,2225-2242,2244-2260,2262-2303,2308-2338
+crates/luminars-render/src/portrait.rs
+  h_8f297825d1fe21 4,31-56
+crates/luminars-vision/Cargo.toml
+  h_8f297825d1fe21 18
+crates/luminars-vision/src/lib.rs
+  h_8f297825d1fe21 32
+crates/luminars-vision/src/mask_ops.rs
+  h_8f297825d1fe21 8,10,12-14,17,19-24,26-30,32,34-48,50-61,63-75,77-84,86-110,112,118-157,159-163,165-167,169-185,187-208,210-211,213-228,230,232-240
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.2",
+  "base_commit_sha": "cdd06fe34eca3e24e331a685e74a7a5e80eb08bb",
+  "prompts": {},
+  "humans": {
+    "h_8f297825d1fe21": {
+      "author": "zhangshuyuan <zhangshuyuan@kingsoft.com>"
+    }
+  }
+}
