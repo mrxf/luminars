@@ -4,9 +4,9 @@ use crate::quality::{PortraitQuality, assess_portrait};
 use crate::cache::{AssetCache, CachedAsset, FileFingerprint};
 use crate::history::{RevisionSummary, SessionHistory, compute_recipe_diff};
 use luminars_core::{
-    ContentCatalog, ImageDecoder, ImageEncoder, ImageInspection, Lut3D, OutputFormat, Recipe,
-    Result, StandardImageIo, SubjectPortraitRecipe, XmpMetadata, find_companion_profile_by_uuid,
-    parse_xmp_file,
+    ContentCatalog, ImageDecoder, ImageEncoder, ImageInspection, LinearImage, Lut3D, OutputFormat,
+    Recipe, Result, StandardImageIo, SubjectPortraitRecipe, XmpMetadata,
+    find_companion_profile_by_uuid, parse_xmp_file,
 };
 use luminars_render::{
     RenderBackend, RenderInput, RenderOptions, compose_before_after, create_best_backend,
@@ -389,14 +389,34 @@ impl LuminarsEngine {
 
     /// Load or fetch cached proxy + semantic vision analysis for `path`.
     fn get_or_analyze_asset(&self, path: &Path, preview_max_edge: u32) -> Result<(Arc<CachedAsset>, bool)> {
+        let (asset, _full, hit) = self.get_or_analyze_asset_with_full(path, preview_max_edge, false)?;
+        Ok((asset, hit))
+    }
+
+    /// Load or fetch cached proxy + semantic vision analysis for `path`, optionally retaining
+    /// the already-decoded full-resolution [`LinearImage`] to avoid decoding RAW/raster inputs twice.
+    fn get_or_analyze_asset_with_full(
+        &self,
+        path: &Path,
+        preview_max_edge: u32,
+        need_full: bool,
+    ) -> Result<(Arc<CachedAsset>, Option<Arc<LinearImage>>, bool)> {
         let fp = FileFingerprint::from_path(path)?;
         if let Some(hit) = self.assets.get(&fp)
-            && hit.preview_image.long_edge() >= preview_max_edge.max(256).min(hit.full_width.max(hit.full_height))
+            && hit.preview_image.long_edge()
+                >= preview_max_edge
+                    .max(256)
+                    .min(hit.full_width.max(hit.full_height))
         {
-            return Ok((hit, true));
+            let full = if need_full {
+                Some(Arc::new(self.decoder.decode_path(path)?))
+            } else {
+                None
+            };
+            return Ok((hit, full, true));
         }
 
-        let full = self.decoder.decode_path(path)?;
+        let full = Arc::new(self.decoder.decode_path(path)?);
         let preview = Arc::new(full.downscale_to_max_edge(preview_max_edge.max(256))?);
         let vision_proxy = preview.downscale_to_max_edge(VISION_PROXY_LONG_EDGE)?;
         let analysis = Arc::new(self.vision.analyze_proxy(&vision_proxy)?);
@@ -420,7 +440,8 @@ impl LuminarsEngine {
             inspection,
         });
         self.assets.insert(fp, asset.clone());
-        Ok((asset, false))
+        let retained_full = if need_full { Some(full) } else { None };
+        Ok((asset, retained_full, false))
     }
 
     fn load_lut_cached(&self, path: &Path) -> Result<Arc<Lut3D>> {
@@ -622,7 +643,8 @@ impl LuminarsEngine {
             None => None,
         };
 
-        let (asset, cache_hit) = self.get_or_analyze_asset(&req.input_path, req.preview_max_edge)?;
+        let (asset, full_opt, cache_hit) =
+            self.get_or_analyze_asset_with_full(&req.input_path, req.preview_max_edge, !req.preview_mode)?;
 
         let source_img = if req.preview_mode {
             if asset.preview_image.long_edge() > req.preview_max_edge {
@@ -631,7 +653,10 @@ impl LuminarsEngine {
                 asset.preview_image.clone()
             }
         } else {
-            Arc::new(self.decoder.decode_path(&req.input_path)?)
+            match full_opt {
+                Some(full) => full,
+                None => Arc::new(self.decoder.decode_path(&req.input_path)?),
+            }
         };
 
         let mut analysis = asset.analysis.clone();
@@ -692,6 +717,69 @@ impl LuminarsEngine {
             vision_backend: analysis.backend_name.clone(),
             cache_hit,
             portrait_quality,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Fast direct scenic / non-portrait render path: decodes the source image once and executes
+    /// the color/detail/geometry/effects pipeline with `analysis: None` (skipping proxy creation,
+    /// skin/feature mask estimation, and post-render portrait quality telemetry).
+    pub fn apply_scenic_recipe(&self, req: &ApplyRequest) -> Result<ApplyResponse> {
+        let started = Instant::now();
+        req.recipe.validate()?;
+
+        let lut = match &req.recipe.color.lut_path {
+            Some(p) => Some(self.load_lut_cached(p)?),
+            None => None,
+        };
+
+        let source_img = if req.preview_mode {
+            Arc::new(
+                self.decoder
+                    .decode_preview_path(&req.input_path, req.preview_max_edge.max(256))?,
+            )
+        } else {
+            Arc::new(self.decoder.decode_path(&req.input_path)?)
+        };
+
+        let rendered = self.backend.render(&RenderInput {
+            image: &source_img,
+            recipe: &req.recipe,
+            analysis: None,
+            lut: lut.as_deref(),
+            options: RenderOptions::default(),
+        })?;
+
+        let final_img = if req.side_by_side_compare {
+            let aligned;
+            let before = if req.recipe.geometry.is_noop() {
+                source_img.as_ref()
+            } else {
+                aligned = luminars_render::cpu::apply_geometry(&source_img, &req.recipe.geometry)?;
+                &aligned
+            };
+            compose_before_after(before, &rendered)?
+        } else {
+            rendered
+        };
+
+        let fmt = OutputFormat::from_path(
+            &req.output_path,
+            req.recipe.output.jpeg_quality,
+            req.recipe.output.bit_depth_16 && !req.preview_mode,
+        );
+        self.encoder.encode_path(&final_img, &req.output_path, fmt)?;
+
+        Ok(ApplyResponse {
+            output_path: req.output_path.display().to_string(),
+            width: final_img.width,
+            height: final_img.height,
+            preview_mode: req.preview_mode,
+            side_by_side_compare: req.side_by_side_compare,
+            render_backend: self.backend.name().to_string(),
+            vision_backend: "skipped-scenic".to_string(),
+            cache_hit: false,
+            portrait_quality: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
